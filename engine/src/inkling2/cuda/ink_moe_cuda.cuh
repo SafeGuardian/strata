@@ -1912,7 +1912,7 @@ __device__ __forceinline__ float dot16_h2_2acc(const __half2 (&w)[8], const __ha
         a1 = fmaf(wa.y, xa.y, fmaf(wb.y, xb.y, a1));
     }
     return a0 + a1;
-#endif
+#else
     __half2 a0 = __hmul2(w[0], x0[0]);
     __half2 a1 = __hmul2(w[1], x0[1]);
     a0 = __hfma2(w[2], x0[2], a0);
@@ -1923,6 +1923,7 @@ __device__ __forceinline__ float dot16_h2_2acc(const __half2 (&w)[8], const __ha
     a1 = __hfma2(w[7], x1[3], a1);
     const float2 f = __half22float2(__hadd2(a0, a1));
     return f.x + f.y;
+#endif
 }
 
 // ---- Ultra-Lean 128B-Coalesced uint4 High-Occupancy SF4/MX8 Gate+Up+SITU Kernel ----
