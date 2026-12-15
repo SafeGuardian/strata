@@ -5030,7 +5030,8 @@ struct InkCudaRunner {
             }
         } else {
 #if defined(STRATA_INK_PASCAL_FP32)
-            if (M <= 16 && (cur_cc == 61 || cur_cc == 62) && (K % 256) == 0
+            static const bool sk_gemv_off = [] { const char* e = std::getenv("STRATA_INK_PASCAL_SK_GEMV"); return e != nullptr && e[0] == '0'; }();
+            if (!sk_gemv_off && M <= 16 && (cur_cc == 61 || cur_cc == 62) && (K % 256) == 0
                 && (ti.fmt == FMT_S5_K || ti.fmt == FMT_S6_K || ti.fmt == FMT_S8_K)) {
                 launch_ink_gemv_sk_f32(ti.fmt, W, X, Y, M, N, K, st);
                 return;
