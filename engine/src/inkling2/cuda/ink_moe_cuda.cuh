@@ -1901,6 +1901,18 @@ __device__ __forceinline__ float dot16_h2_2acc(const __half2 (&w)[8], const __ha
     const uint4 v1 = *reinterpret_cast<const uint4*>(xh2 + 4);
     const __half2* x0 = reinterpret_cast<const __half2*>(&v0);
     const __half2* x1 = reinterpret_cast<const __half2*>(&v1);
+#if defined(STRATA_INK_PASCAL_FP32) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 620)
+    // GP102/GP104/GP106 and Tegra X2 run half2 arithmetic at 1/64 of the FP32 rate: products and sums in FP32 instead
+    float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 wa = __half22float2(w[j]),     xa = __half22float2(x0[j]);
+        const float2 wb = __half22float2(w[4 + j]), xb = __half22float2(x1[j]);
+        a0 = fmaf(wa.x, xa.x, fmaf(wb.x, xb.x, a0));
+        a1 = fmaf(wa.y, xa.y, fmaf(wb.y, xb.y, a1));
+    }
+    return a0 + a1;
+#endif
     __half2 a0 = __hmul2(w[0], x0[0]);
     __half2 a1 = __hmul2(w[1], x0[1]);
     a0 = __hfma2(w[2], x0[2], a0);

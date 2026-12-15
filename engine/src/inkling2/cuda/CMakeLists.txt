@@ -105,6 +105,9 @@ target_link_libraries(strata_inkling_cuda PUBLIC
   ${CMAKE_DL_LIBS}   # dlopen / dlsym in the FP8 engines (glibc < 2.34 keeps them in libdl)
 )
 
+if(STRATA_INK_PASCAL_FP32)
+  target_compile_definitions(strata_inkling_cuda PRIVATE STRATA_INK_PASCAL_FP32=1)
+endif()
 target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_CUDA=1)
 target_link_libraries(strata-inkling PRIVATE strata_inkling_cuda)
 
