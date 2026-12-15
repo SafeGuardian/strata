@@ -1136,6 +1136,8 @@ class StrataEngine:
         # next turn at the end of that prompt (the prompt-end checkpoint), not only from the whole held stream: the reply it
         # decoded (hidden thinking, a call's own spacing) is never sent back token for token (#6733)
         self.slot_prompt: list[list[int]] = [[] for _ in range(self.batch)]
+        # Inkling-2-Mini: the shared prefix (pin=N) the engine last pinned in each slot (STRATA_INKLING_PIN_ROUTE)
+        self.slot_pin: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
@@ -2265,7 +2267,38 @@ class StrataEngine:
 
     _side_note_said = False      # the "--parallel 2 keeps it" line is printed once per server run
 
-    def _inkling_route(self, prompt: list[int]) -> int:
+    @staticmethod
+    def inkling_pin_route() -> bool:
+        """STRATA_INKLING_PIN_ROUTE=1: a request that continues no slot's conversation but starts with the shared prefix (pin=N) a free slot
+        has pinned goes to that slot, so the engine restores the pinned checkpoint instead of reading the prefix again: a new chat of the same
+        client (its system prompt and tools), or a chat whose history was compressed.  The conversation that slot held is replaced (the
+        conversation cache keeps it, when it is on).  Off by default: every decision is as before."""
+        return os.environ.get("STRATA_INKLING_PIN_ROUTE", "").strip().lower() in ("1", "true", "yes", "on")
+
+    @staticmethod
+    def pin_of(keys: str) -> int:
+        m = re.search(r" pin=(\d+)", keys or "")
+        return int(m.group(1)) if m else 0
+
+    def _note_pin(self, b: int, prompt: list[int], pin: int) -> None:
+        """What the engine keeps pinned in slot b after this request: its own pin, else the old one while the prompt still starts with it."""
+        if not hasattr(self, "slot_pin"):
+            return
+        old = self.slot_pin[b]
+        if old and len(prompt) > len(old) and prompt[:len(old)] == old and (not pin or pin == len(old)):
+            return
+        self.slot_pin[b] = list(prompt[:pin]) if 0 < pin < len(prompt) else []
+
+    def _pinned_slot(self, prompt: list[int], pin: int) -> int | None:
+        """A free slot whose pinned prefix is this request's pin (STRATA_INKLING_PIN_ROUTE): the one used longest ago."""
+        if not (pin >= self.INKLING_ROUTE_MIN and getattr(self, "inkling_engine", False) and self.inkling_pin_route()):
+            return None
+        pins = getattr(self, "slot_pin", None) or []
+        hit = [b for b in range(min(self.batch, len(pins))) if not self.slot_busy[b] and len(pins[b]) == pin < len(prompt)
+               and prompt[:pin] == pins[b]]
+        return min(hit, key=lambda b: self.slot_used[b]) if hit else None
+
+    def _inkling_route(self, prompt: list[int], pin: int = 0) -> int:
         """Inkling-2-Mini with several slots, nothing else running: where this prompt goes.  0 is the solo path (GEN: slot 0, where
         the drafter works); another number is the slot BGEN reads it in (no drafts there).  The engine keeps one conversation per slot
         and a request that does not continue it wipes it, so (#6733, the reports of LobeHub / Hermes titles, mstrent's table):
@@ -2282,6 +2315,9 @@ class StrataEngine:
                       f"prefix per slot {held}", flush=True)
             if held[best] >= self.INKLING_ROUTE_MIN:
                 return best
+            pb = self._pinned_slot(prompt, pin)
+            if pb is not None:
+                return pb
             if (not self.slot_busy[0] and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
                     and (len(prompt) < self.SIDE_REQUEST_MIN or self._keeps_slot0_chat())):
                 free = [b for b in range(1, self.batch) if not self.slot_busy[b]]
@@ -2315,6 +2351,7 @@ class StrataEngine:
                                    ling32=getattr(self, "ling32_engine", False),
                                    split=getattr(self, "split_engine", False),
                                    q4s=getattr(self, "q4s_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+        pin0 = self.pin_of(keys0)                       # Inkling: the shared prefix this request pins (STRATA_INKLING_PIN_ROUTE routes by it)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -2396,7 +2433,7 @@ class StrataEngine:
                             yield None
                     continue                            # with the control lines again: is it still the only one?
                 if getattr(self, "inkling_engine", False) and self.batch > 1:
-                    solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
+                    solo = alone and left > 1 and not embeddings and self._inkling_route(prompt, pin0) == 0
                 else:
                     solo = pictures or (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)))
                 if solo:
@@ -2410,6 +2447,7 @@ class StrataEngine:
                         self.slot_used[0] = time.time()     # (#7226: the solo path used slot 0 now: the least-recently-used choice and the keep window read it)
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
+                        self._note_pin(0, prompt, pin0)
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
@@ -2435,7 +2473,7 @@ class StrataEngine:
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
-                                reserved = self.pick_slot(prompt)
+                                reserved = self.pick_slot(prompt, pin=pin0)
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
@@ -2492,7 +2530,7 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, patience_until=patience)
+                                slot = self.pick_slot(prompt, patience_until=patience, pin=pin0)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2510,7 +2548,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience, pin=pin0) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -2521,7 +2559,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience, pin=pin0) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -2572,6 +2610,8 @@ class StrataEngine:
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
                         self.slot_prompt[slot] = list(prompt)   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
+                    if getattr(self, "inkling_engine", False):
+                        self._note_pin(slot, prompt, pin0)
                     adm_from = len(out)                     # (the admission's own token comes after these)
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
@@ -2872,7 +2912,7 @@ class StrataEngine:
         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
 
-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
+    def pick_slot(self, prompt: list[int], patience_until: float | None = None, pin: int = 0) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
@@ -2900,6 +2940,10 @@ class StrataEngine:
         agreed = {}
         held_prefix = lambda b: self._slot_prefix(b, prompt, agreed)
         best = max(free, key=held_prefix)
+        if getattr(self, "inkling_engine", False) and held_prefix(best) < self.INKLING_ROUTE_MIN:
+            pb = self._pinned_slot(prompt, pin)
+            if pb is not None:
+                return pb
         # #7226: slot 0 holds a long chat and another slot is free: the drafter's preference gives way (the chat keeps its slot; the request takes an empty or the
         # least recently used slot below).  STRATA_INKLING_KEEP_CHATS=0 brings back the 0.2.22 rule.
         keep0 = getattr(self, "inkling_engine", False) and self._keeps_slot0_chat() and any(b != 0 for b in free)

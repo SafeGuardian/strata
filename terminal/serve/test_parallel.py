@@ -344,6 +344,8 @@ class PickSlot(unittest.TestCase):
         e.slot_busy = [False] * n
         e.slot_held = [[] for _ in range(n)]
         e.slot_prompt = [[] for _ in range(n)]     # a real engine sets it at start and _slot_prefix reads it (this lazy fixture lacked it)
+        e.slot_pin = [[] for _ in range(n)]
+        e.slot_cv = threading.Condition()
         e.slot_used = [0.0] * n
         e.slot_live = [None] * n
         e.slot_group = [0] * n
@@ -413,6 +415,37 @@ class PickSlot(unittest.TestCase):
                 e.slot_busy = [False] * 3
                 e.slot_used[0] = time.time() - StrataEngine.KEEP_IDLE_S - 60           # a chat nobody has used for a long time is not kept: the lone client
                 self.assertEqual(e.pick_slot([7, 8]), 0)                               # that starts a new conversation drafts in slot 0, as in 0.2.22
+
+    def test_a_request_that_continues_nothing_goes_to_the_slot_that_pinned_its_prefix(self):
+        # STRATA_INKLING_PIN_ROUTE=1: a compressed chat or a new chat of the same client starts with the system prompt and tools the engine pinned
+        # (pin=N) in one slot; it goes there, so the engine restores that checkpoint instead of reading the prefix again in an empty slot
+        sysp = list(range(100, 100 + 4096))
+        for env, want in (({"STRATA_INKLING_PIN_ROUTE": "1"}, 0), ({}, 1)):
+            with self.subTest(env=env), mock.patch.dict("os.environ", env):
+                if not env:
+                    os.environ.pop("STRATA_INKLING_PIN_ROUTE", None)
+                e = self.inkling(2, "off")
+                e.slot_held = [sysp + [1] * 3000, []]
+                e.slot_used = [time.time(), 0.0]
+                e._note_pin(0, sysp + [1] * 3000, len(sysp))
+                compressed = sysp + [2] * 500
+                self.assertEqual(e.pick_slot(compressed, pin=len(sysp)), want)
+                self.assertEqual(e._inkling_route(compressed, len(sysp)), want)
+                self.assertEqual(e.pick_slot(compressed, pin=len(sysp) - 2048), 1)      # another pin: the engine could not restore it
+                self.assertEqual(e.pick_slot(sysp + [1] * 3000 + [5], pin=len(sysp)), 0)  # the chat's own next turn, as before
+                self.assertEqual(e.pick_slot([7] * 5000, pin=0), 1)                    # a cold request without a pin, as before
+
+    def test_the_pinned_prefix_follows_what_the_engine_keeps(self):
+        e = self.inkling(2, "off")
+        sysp = list(range(100, 200))
+        e._note_pin(1, sysp + [1, 2], 100)
+        self.assertEqual(e.slot_pin[1], sysp)
+        e._note_pin(1, sysp + [3, 4], 0)            # a request that reuses the pinned prefix leaves it pinned
+        self.assertEqual(e.slot_pin[1], sysp)
+        e._note_pin(1, [9] + sysp, 0)                # one that does not start with it rewrites that K/V
+        self.assertEqual(e.slot_pin[1], [])
+        self.assertEqual(StrataEngine.pin_of(" temp=0.6 pin=4096 ckpt=0"), 4096)
+        self.assertEqual(StrataEngine.pin_of(" temp=0.6"), 0)
 
     def test_the_keep_switch_is_on_unless_it_is_set_to_zero(self):
         for val, want in ((None, True), ("", True), ("1", True), ("0", False), ("false", False), ("No", False), ("off", False)):
