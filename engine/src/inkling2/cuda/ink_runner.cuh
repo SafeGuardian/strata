@@ -5029,6 +5029,13 @@ struct InkCudaRunner {
                 gemm_bf16_compat(w_dst, X, Y, M, N, K, N, reuse_x_bf16, true);
             }
         } else {
+#if defined(STRATA_INK_PASCAL_FP32)
+            if (M <= 16 && (cur_cc == 61 || cur_cc == 62) && (K % 256) == 0
+                && (ti.fmt == FMT_S5_K || ti.fmt == FMT_S6_K || ti.fmt == FMT_S8_K)) {
+                launch_ink_gemv_sk_f32(ti.fmt, W, X, Y, M, N, K, st);
+                return;
+            }
+#endif
             const size_t cap = m.all_sf4_vram
                 ? ((size_t)kInkQDim * kInkHidden)
                 : ((size_t)kInkDsparkInter * kInkHidden);
