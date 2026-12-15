@@ -43,6 +43,8 @@ ARG BUILD_INKLING=1
 # Ling-3.2-Air (strata-ling32): off until it is released; it is built for the architectures of CUDA_ARCHITECTURES that are 75 or newer (Turing runs the SIMT kernels; the tensor-core paths are sm_80+)
 ARG BUILD_LING32=0
 ARG ENGINE_VERSION=
+# extra engine CMake options, e.g. -DSTRATA_INK_PASCAL_FP32=ON for a Tesla P40 / GTX 10 build
+ARG ENGINE_CMAKE_ARGS=
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r terminal/requirements.txt -r terminal/requirements-build.txt
 # ggml comes from the vendored engine/third_party/strata-ggml; strata-vision is Strata's own reader (terminal/tools/vision/own): nothing is downloaded
 RUN set -e; \
@@ -55,7 +57,7 @@ RUN set -e; \
     /venv/bin/cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
         -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_BUILD_HY4=$hy4 -DSTRATA_BUILD_INKLING=$ink -DSTRATA_BUILD_LING32=$ling -DLING32_CUDA=$ling "-DLING32_CUDA_ARCH=${lingarch:-86}" \
         -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON \
-        "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
+        "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $ENGINE_CMAKE_ARGS; \
     . tools/packaging/engine_targets.sh; targets=$(engine_targets /venv/bin/cmake build); \
     [ "$BUILD_HY4" = "1" ] && targets="$targets strata-hy4" || true; \
     [ "$BUILD_INKLING" = "1" ] && targets="$targets strata-inkling" || true; \

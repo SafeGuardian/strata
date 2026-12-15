@@ -26,6 +26,7 @@ macro(strata_cuda_toolchain)
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
   option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
+  option(STRATA_INK_PASCAL_FP32 "Inkling on sm_61/sm_62 (Tesla P40, GTX 10): FP32 SF4/MX8 expert dots (half2 math is 1/64 rate there) and a one-pass S_K GEMV for M <= 16" OFF)
   option(STRATA_BW_Q4_BUILD "opt-in Blackwell sm_120a-real build additions for STRATA_BW_Q4=1 (default OFF)" OFF)
   if(_strata_cuda_arch_defaulted)
     # a recommendation, not a refusal: the release engine is built for 75;86;89;120, a hand build names its card
