@@ -2281,11 +2281,9 @@ class StrataEngine:
         return int(m.group(1)) if m else 0
 
     def _note_pin(self, b: int, prompt: list[int], pin: int) -> None:
-        """What the engine keeps pinned in slot b after this request: its own pin, else the old one while the prompt still starts with it."""
+        """What slot b holds pinned after this request: its own pin.  An unpinned request clears the record: the engine keeps the old
+        pin only when that request reused it, which the server does not see, so a stale entry would send the next pinned chat here."""
         if not hasattr(self, "slot_pin"):
-            return
-        old = self.slot_pin[b]
-        if old and len(prompt) > len(old) and prompt[:len(old)] == old and (not pin or pin == len(old)):
             return
         self.slot_pin[b] = list(prompt[:pin]) if 0 < pin < len(prompt) else []
 

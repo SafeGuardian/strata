@@ -440,9 +440,9 @@ class PickSlot(unittest.TestCase):
         sysp = list(range(100, 200))
         e._note_pin(1, sysp + [1, 2], 100)
         self.assertEqual(e.slot_pin[1], sysp)
-        e._note_pin(1, sysp + [3, 4], 0)            # a request that reuses the pinned prefix leaves it pinned
+        e._note_pin(1, sysp + [3, 4], len(sysp))     # the next request with the same pin keeps it
         self.assertEqual(e.slot_pin[1], sysp)
-        e._note_pin(1, [9] + sysp, 0)                # one that does not start with it rewrites that K/V
+        e._note_pin(1, sysp + [3, 4], 0)            # an unpinned one may have rewritten that K/V: no route on a guess
         self.assertEqual(e.slot_pin[1], [])
         self.assertEqual(StrataEngine.pin_of(" temp=0.6 pin=4096 ckpt=0"), 4096)
         self.assertEqual(StrataEngine.pin_of(" temp=0.6"), 0)
