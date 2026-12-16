@@ -5058,6 +5058,18 @@ struct InkCudaRunner {
 
     // Strictly O(1)-VRAM prefill attention scratch (fixed KV_TILE = 2048 -> ~114 MiB forever, fixes #6609 & #6605!).
     // Non-fatal: returns false if VRAM is tight so caller seamlessly falls back to zero-VRAM k_ink_flash_gqa_gqa3!
+    // sm_61/sm_62 (STRATA_INK_PASCAL_FP32): the cuBLAS KV-tiled prefill attention below (FP16 operands, FP32 math) instead of the
+    // per-query kernel that reads the whole K/V for each token; STRATA_INK_PASCAL_PF_ATTN=0 keeps the per-query kernel.
+    static bool pascal_pf_attn(int cc) {
+#if defined(STRATA_INK_PASCAL_FP32)
+        static const bool off = [] { const char* e = std::getenv("STRATA_INK_PASCAL_PF_ATTN"); return e != nullptr && e[0] == '0'; }();
+        return !off && (cc == 61 || cc == 62);
+#else
+        (void)cc;
+        return false;
+#endif
+    }
+
     bool ensure_pf_attn(int /*K_len*/) {
         constexpr int Q_CH = 256;
         if (d_pf_q && pf_kv_cap >= kInkPfKvTile) return true;
@@ -5986,7 +5998,7 @@ struct InkCudaRunner {
                 k_ink_flash_pf_mma<<<dim3((M + 63) / 64, kInkHeads), 128, 0, st>>>(
                     d_q, kv_desc[visit], d_rel_table, d_sinks, d_gate_attn,
                     slot0, p0_val, M, is_swa, d_attn_out);
-            } else if (mode == 0 && (M >= 128 || t2_attn) && (cur_cc >= 70 || cur_cc == 60) && ensure_pf_attn(kInkPfKvTile)) {
+            } else if (mode == 0 && (M >= 128 || t2_attn) && (cur_cc >= 70 || cur_cc == 60 || pascal_pf_attn(cur_cc)) && ensure_pf_attn(kInkPfKvTile)) {
                 // O(1)-VRAM KV-Tiled Online-Softmax Tensor Core Prefill Attention (fixed <= ~114 MiB even at 256K+ ctx!)
                 const bool use_fp16_pf = (cur_cc < 80);
                 const cudaDataType_t pf_dt = use_fp16_pf ? CUDA_R_16F : CUDA_R_16BF;
