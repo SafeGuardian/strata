@@ -2891,6 +2891,17 @@ inline bool ink_has_int8_tc() {
     });
 }
 
+#if defined(STRATA_INK_PASCAL_FP32)
+inline bool ink_is_sm61_62() {
+    static strata::core::PerDeviceFlag flag;
+    const int dev = ink_cap_device();
+    return flag.get(dev, [dev] {
+        cudaDeviceProp p{};
+        return cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major == 6 && (p.minor == 1 || p.minor == 2);
+    });
+}
+#endif
+
 inline bool ink_has_wmma_f16() {
     static strata::core::PerDeviceFlag flag;
     const int dev = ink_cap_device();
@@ -4407,7 +4418,15 @@ inline void launch_ink_moe_dispatch_only(
     const bool use_pf_tile = pf_tile_env && use_fp16_tc && M >= kInkPrefillTileMinM && (info.has_sf4 || info.has_mx8);
     // The card's table row picks the tile size and the kernel variant for this batch range (RTX 50 fast mode); everything else is the shipped rule.
     const Sm120MoeSel sm_sel = (use_sm120_tc && ws.sm120_tc_smallm && ws.sm120_dev >= 0) ? sm120_moe_sel(sm120_cfg(ws.sm120_dev), M) : Sm120MoeSel{};
-    const int tile_rows = use_pf_tile ? kInkPrefillTileRows
+#if defined(STRATA_INK_PASCAL_FP32)
+    // sm_61/sm_62 prefill chunks: the FP32 64-token-tile kernel (k_ink_moe_pf_f32); STRATA_INK_PASCAL_PF_MOE=0 keeps the 4-token kernels.
+    static const bool pascal_pf_env = [] { const char* e = std::getenv("STRATA_INK_PASCAL_PF_MOE"); return !(e && e[0] == '0'); }();
+    const bool use_pascal_pf = pascal_pf_env && !use_sm120_tc && !use_fp16_tc && !use_wmma_tc && M >= kInkPrefillTileMinM &&
+                               (info.has_sf4 || info.has_mx8) && ink_is_sm61_62();
+#else
+    constexpr bool use_pascal_pf = false;
+#endif
+    const int tile_rows = (use_pf_tile || use_pascal_pf) ? kInkPrefillTileRows
                         : use_wmma_tc ? ((M <= 128) ? 16 : 64)
                         : sm_sel.active ? sm_sel.tile_rows
                                       : ((M <= 128 || use_fp16_tc) ? 16 : 64);
@@ -4496,6 +4515,15 @@ inline void launch_ink_moe_dispatch_only(
                 k_ink_moe_sf4_mx8_fp16tc<false><<<grid, 256, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
                 ink_moe_mark(3);
             }
+#if defined(STRATA_INK_PASCAL_FP32)
+        } else if (use_pascal_pf) {
+            const int mt = ink_moe_max_tiles(M, kInkPrefillTileRows);
+            const unsigned grid = (unsigned)std::min(std::max(1, mt * 18), 4096);
+            k_ink_moe_pf_f32<true><<<grid, 256, 0, st>>>(sec4_base, experts, ws.tb, x_f32, nullptr, ws.h_f32);
+            ink_moe_mark(2);
+            k_ink_moe_pf_f32<false><<<grid, 256, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
+            ink_moe_mark(3);
+#endif
         } else {
             dim3 g16(kInkInter / 16, max_act);
             if (M == 1) {
