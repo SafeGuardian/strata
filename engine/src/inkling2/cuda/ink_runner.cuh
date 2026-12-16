@@ -4791,6 +4791,29 @@ struct InkCudaRunner {
     // ---- Dense linear projection helper: Y[M, N] = X[M, K] @ W[N, K]^T ----
     void linear_multi(const std::string* names, float* const* Ys, int count, const float* X, int M, bool exact_fp32_x = false) {
         if (count <= 0) return;
+        // sm_61/62 (STRATA_INK_PASCAL_QKV=1): a mixed-format list (Q8_ROW wq/gate + BF16 wr/wk/wv) runs as one fused launch per format
+        static const bool pascal_qkv = [] { const char* e = std::getenv("STRATA_INK_PASCAL_QKV"); return e && e[0] == '1'; }();
+        if (pascal_qkv && count > 1 && count <= 5) {
+            const int cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
+            const int fmt0 = m.tinfo(names[0]).fmt;
+            bool mixed = false;
+            for (int i = 1; i < count; ++i) mixed = mixed || m.tinfo(names[i]).fmt != fmt0;
+            if (mixed && (cc == 61 || cc == 62)) {
+                bool done[5] = {};
+                for (int i = 0; i < count; ++i) {
+                    if (done[i]) continue;
+                    std::string gn[5];
+                    float* gy[5] = {};
+                    int n = 0;
+                    const int f = m.tinfo(names[i]).fmt;
+                    for (int j = i; j < count; ++j) {
+                        if (!done[j] && m.tinfo(names[j]).fmt == f) { gn[n] = names[j]; gy[n] = Ys[j]; ++n; done[j] = true; }
+                    }
+                    linear_multi(gn, gy, n, X, M, exact_fp32_x);
+                }
+                return;
+            }
+        }
         const auto& ti0 = m.tinfo(names[0]);
         const int K = (int)ti0.cols();
         const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;

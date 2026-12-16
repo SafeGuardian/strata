@@ -1929,7 +1929,7 @@ __device__ __forceinline__ float dot16_h2_2acc(const __half2 (&w)[8], const __ha
 // ---- Ultra-Lean 128B-Coalesced uint4 High-Occupancy SF4/MX8 Gate+Up+SITU Kernel ----
 // Grid: (1152 / 16 = 72, max_active), Block: 128 (16 features/CTA, 8 lanes/feature -> 576 CTAs at M=1 = 3.4 full waves on 170 SMs!)
 // Uses 1-instruction hardware e4m3x2_to_f32x2 (zero branches!) + hoisted w_outer + dedicated n_e==1 fast path!
-template <int MAX_M>
+template <int MAX_M, bool PRE = false>
 __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
     const uint8_t* __restrict__ sec4_base,
     const InkExpertDev* __restrict__ experts,
@@ -1956,6 +1956,26 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
     if (ed.gu_code == FMT_SF4) {
         const float2 h01 = *reinterpret_cast<const float2*>(body);
         w_outer = h01.x / h01.y;
+    }
+    // PRE (sm_61/62, STRATA_INK_PASCAL_DEC_MOE=1): a one-token SF4 expert issues all 9 gate/up loads per lane before the x staging and the barrier
+    uint4 pg[PRE ? 9 : 1], pu[PRE ? 9 : 1];
+    uint16_t pgs[PRE ? 9 : 1], pus[PRE ? 9 : 1];
+    if constexpr (PRE) {
+        if (ed.gu_code == FMT_SF4 && n_total == 1) {
+            constexpr size_t W_P_ROW = kInkHidden / 2;
+            constexpr size_t W_S_ROW = kInkHidden / 16;
+            const uint8_t* base_p = body + 16;
+            const uint8_t* base_s = base_p + (size_t)(2 * kInkInter) * W_P_ROW;
+            const uint4* gp16 = reinterpret_cast<const uint4*>(base_p + (size_t)(2 * feat) * W_P_ROW);
+            const uint4* up16 = reinterpret_cast<const uint4*>(base_p + (size_t)(2 * feat + 1) * W_P_ROW);
+            const uint16_t* gs2 = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * feat) * W_S_ROW);
+            const uint16_t* us2 = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * feat + 1) * W_S_ROW);
+#pragma unroll
+            for (int j = 0; j < 9; ++j) {
+                const int i = lg + 8 * j;
+                pg[j] = gp16[i]; pu[j] = up16[i]; pgs[j] = gs2[i]; pus[j] = us2[i];
+            }
+        }
     }
     __shared__ alignas(16) __half2 s_x[MAX_M][kInkHidden / 2];
 
@@ -1984,6 +2004,24 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                 const uint16_t* gs2 = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * feat) * W_S_ROW);
                 const uint16_t* us2 = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * feat + 1) * W_S_ROW);
 
+                if (PRE && n_total == 1) {
+#pragma unroll
+                    for (int j = 0; j < (PRE ? 9 : 1); ++j) {
+                        const int i = lg + 8 * j;
+                        const float2 sg = e4m3x2_to_f32x2(pgs[j]);
+                        const float2 su = e4m3x2_to_f32x2(pus[j]);
+                        __half2 gw[8], uw[8];
+                        const __half2* xh0 = s_x[0] + i * 16;
+                        sf4_decode16_h2(pg[j].x, pg[j].y, gw);
+                        sf4_decode16_h2(pu[j].x, pu[j].y, uw);
+                        ag0 = fmaf(dot16_h2_2acc(gw, xh0), sg.x, ag0);
+                        au0 = fmaf(dot16_h2_2acc(uw, xh0), su.x, au0);
+                        sf4_decode16_h2(pg[j].z, pg[j].w, gw);
+                        sf4_decode16_h2(pu[j].z, pu[j].w, uw);
+                        ag0 = fmaf(dot16_h2_2acc(gw, xh0 + 8), sg.y, ag0);
+                        au0 = fmaf(dot16_h2_2acc(uw, xh0 + 8), su.y, au0);
+                    }
+                } else
                 for (int i = lg; i < 72; i += 8) {
                     const uint4 gv = gp16[i], uv = up16[i];
                     const float2 sg = e4m3x2_to_f32x2(gs2[i]);
@@ -2112,7 +2150,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
 
 // ---- Ultra-Lean 128B-Coalesced uint4 High-Occupancy SF4/MX8 Down Projection Kernel ----
 // Grid: (1152 / 16 = 72, max_active), Block: 128 (16 row-pairs/CTA -> 32 outputs/CTA, 576 CTAs at M=1 = 3.4 waves on 170 SMs!)
-template <int MAX_M>
+template <int MAX_M, bool PRE = false>
 __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
     const uint8_t* __restrict__ sec4_base,
     const InkExpertDev* __restrict__ experts,
@@ -2141,6 +2179,26 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
         const float2 h23 = *reinterpret_cast<const float2*>(body + 8);
         w_outer = h23.x / h23.y;
     }
+    // PRE (sm_61/62, STRATA_INK_PASCAL_DEC_MOE=1): a one-token SF4 expert issues its down loads (5 or 4 per lane) before the h staging and the barrier
+    uint4 pv0[PRE ? 5 : 1], pv1[PRE ? 5 : 1];
+    uint16_t ps0[PRE ? 5 : 1], ps1[PRE ? 5 : 1];
+    if constexpr (PRE) {
+        if (ed.dn_code == FMT_SF4 && n_total == 1) {
+            constexpr size_t W_P_ROW = kInkInter / 2;
+            constexpr size_t W_S_ROW = kInkInter / 16;
+            const uint8_t* base_p = body + ed.dn_off;
+            const uint8_t* base_s = base_p + (size_t)kInkHidden * W_P_ROW;
+            const uint4* p0 = reinterpret_cast<const uint4*>(base_p + (size_t)(2 * pair_r) * W_P_ROW);
+            const uint4* p1 = reinterpret_cast<const uint4*>(base_p + (size_t)(2 * pair_r + 1) * W_P_ROW);
+            const uint16_t* s0 = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * pair_r) * W_S_ROW);
+            const uint16_t* s1 = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * pair_r + 1) * W_S_ROW);
+#pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                const int i = lg + 8 * j;
+                if (i < 36) { pv0[j] = p0[i]; pv1[j] = p1[i]; ps0[j] = s0[i]; ps1[j] = s1[i]; }
+            }
+        }
+    }
     __shared__ alignas(16) __half2 s_h[MAX_M][kInkInter / 2];
 
     for (int off_m = 0; off_m < n_total; off_m += MAX_M) {
@@ -2168,6 +2226,25 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
                 const uint16_t* s0 = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * pair_r) * W_S_ROW);
                 const uint16_t* s1 = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * pair_r + 1) * W_S_ROW);
 
+                if (PRE && n_total == 1) {
+#pragma unroll
+                    for (int j = 0; j < (PRE ? 5 : 1); ++j) {
+                        const int i = lg + 8 * j;
+                        if (i >= 36) break;
+                        const float2 sc0 = e4m3x2_to_f32x2(ps0[j]);
+                        const float2 sc1 = e4m3x2_to_f32x2(ps1[j]);
+                        __half2 w0[8], w1[8];
+                        const __half2* hh = s_h[0] + i * 16;
+                        sf4_decode16_h2(pv0[j].x, pv0[j].y, w0);
+                        sf4_decode16_h2(pv1[j].x, pv1[j].y, w1);
+                        y0 = fmaf(dot16_h2_2acc(w0, hh), sc0.x, y0);
+                        y1 = fmaf(dot16_h2_2acc(w1, hh), sc1.x, y1);
+                        sf4_decode16_h2(pv0[j].z, pv0[j].w, w0);
+                        sf4_decode16_h2(pv1[j].z, pv1[j].w, w1);
+                        y0 = fmaf(dot16_h2_2acc(w0, hh + 8), sc0.y, y0);
+                        y1 = fmaf(dot16_h2_2acc(w1, hh + 8), sc1.y, y1);
+                    }
+                } else
                 for (int i = lg; i < 36; i += 8) {
                     const uint4 v0 = p0[i], v1 = p1[i];
                     const float2 sc0 = e4m3x2_to_f32x2(s0[i]);
@@ -4419,8 +4496,8 @@ inline void launch_ink_moe_dispatch_only(
     // The card's table row picks the tile size and the kernel variant for this batch range (RTX 50 fast mode); everything else is the shipped rule.
     const Sm120MoeSel sm_sel = (use_sm120_tc && ws.sm120_tc_smallm && ws.sm120_dev >= 0) ? sm120_moe_sel(sm120_cfg(ws.sm120_dev), M) : Sm120MoeSel{};
 #if defined(STRATA_INK_PASCAL_FP32)
-    // sm_61/sm_62 prefill chunks: the FP32 64-token-tile kernel (k_ink_moe_pf_f32); STRATA_INK_PASCAL_PF_MOE=0 keeps the 4-token kernels.
-    static const bool pascal_pf_env = [] { const char* e = std::getenv("STRATA_INK_PASCAL_PF_MOE"); return !(e && e[0] == '0'); }();
+    // sm_61/sm_62 prefill chunks: the FP32 64-token-tile kernel (k_ink_moe_pf_f32); opt-in with STRATA_INK_PASCAL_PF_MOE=1.
+    static const bool pascal_pf_env = [] { const char* e = std::getenv("STRATA_INK_PASCAL_PF_MOE"); return e && e[0] == '1'; }();
     const bool use_pascal_pf = pascal_pf_env && !use_sm120_tc && !use_fp16_tc && !use_wmma_tc && M >= kInkPrefillTileMinM &&
                                (info.has_sf4 || info.has_mx8) && ink_is_sm61_62();
 #else
@@ -4526,15 +4603,25 @@ inline void launch_ink_moe_dispatch_only(
 #endif
         } else {
             dim3 g16(kInkInter / 16, max_act);
+#if defined(STRATA_INK_PASCAL_FP32)
+            static const bool pascal_dec_env = [] { const char* e = std::getenv("STRATA_INK_PASCAL_DEC_MOE"); return e && e[0] == '1'; }();
+            const bool pre = pascal_dec_env && ink_is_sm61_62();
+#else
+            constexpr bool pre = false;
+#endif
             if (M == 1) {
-                k_ink_moe_gu_sf4_mx8<1><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
+                if (pre) k_ink_moe_gu_sf4_mx8<1, true><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
+                else     k_ink_moe_gu_sf4_mx8<1><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
                 ink_moe_mark(2);
-                k_ink_moe_dn_sf4_mx8<1><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
+                if (pre) k_ink_moe_dn_sf4_mx8<1, true><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
+                else     k_ink_moe_dn_sf4_mx8<1><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
                 ink_moe_mark(3);
             } else {
-                k_ink_moe_gu_sf4_mx8<4><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
+                if (pre) k_ink_moe_gu_sf4_mx8<4, true><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
+                else     k_ink_moe_gu_sf4_mx8<4><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
                 ink_moe_mark(2);
-                k_ink_moe_dn_sf4_mx8<4><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
+                if (pre) k_ink_moe_dn_sf4_mx8<4, true><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
+                else     k_ink_moe_dn_sf4_mx8<4><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
                 ink_moe_mark(3);
             }
         }
