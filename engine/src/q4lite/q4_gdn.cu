@@ -658,8 +658,15 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     }
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
     namespace K = strata::kernels;
+    static const bool gdn_prof = std::getenv("STRATA_Q4_GDN_PROF") != nullptr;   // opt-in per-subkernel decode timing (cudaEvent pairs, printed every 256 calls)
+    cudaEvent_t ev[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    if (gdn_prof && N == 1) {
+        for (int i = 0; i < 6; ++i) cudaEventCreate(&ev[i]);
+        cudaEventRecord(ev[0], stream);
+    }
     gates(s, w, a, b, sc.gate, sc.beta, N, stream);
     if (N == 1) {   // decode: the fused Flash-Next kernels (or Blackwell 8-way split-CTA 256-CTA recurrence)
+        if (gdn_prof) cudaEventRecord(ev[1], stream);
         K::fused_gdn_conv_l2(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps, stream);
 #if !defined(STRATA_USE_HIP)
         if (bw_gdn_split_active()) {
@@ -669,7 +676,23 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
             return launch_ok(err, "gdn_run(decode_bw)");
         }
 #endif
+        if (gdn_prof) cudaEventRecord(ev[2], stream);
         K::fused_gdn_step_norm(state_f32, sc.h, sc.h + (size_t) s.hk * S, sc.h + (size_t) 2 * s.hk * S, sc.gate, sc.beta, z, w.norm, kEps, y, s.hk, s.hv, stream);
+        if (gdn_prof) {
+            cudaEventRecord(ev[3], stream);
+            cudaEventSynchronize(ev[3]);
+            float ms[3] = {0, 0, 0};
+            cudaEventElapsedTime(&ms[0], ev[0], ev[1]);
+            cudaEventElapsedTime(&ms[1], ev[1], ev[2]);
+            cudaEventElapsedTime(&ms[2], ev[2], ev[3]);
+            static double acc[3] = {0, 0, 0};
+            static long cnt = 0;
+            for (int i = 0; i < 3; ++i) acc[i] += ms[i];
+            if (++cnt % 256 == 0) {
+                std::fprintf(stderr, "gdn decode subprofile over %ld calls: gates %.3f ms, conv_l2 %.3f ms, step_norm %.3f ms\n", cnt, acc[0] / cnt, acc[1] / cnt, acc[2] / cnt);
+            }
+            for (int i = 0; i < 6; ++i) cudaEventDestroy(ev[i]);
+        }
         return launch_ok(err, "gdn_run(decode)");
     }
     conv_l2_kernel<<<dim3(N, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps);
