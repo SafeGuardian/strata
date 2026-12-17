@@ -57,7 +57,10 @@ constexpr unsigned kFull = 0xFFFFFFFFu;
 constexpr int kFRB = Q4_FRB;   // rows per warp in the fused kernel
 constexpr int kRB = Q4_RB;   // rows per warp in the per-pair kernels
 constexpr int kSbUnroll = Q4_SB_UNROLL;
-constexpr int kGRB = 2;      // rows per warp in the grouped kernels
+#ifndef Q4_GRB
+#define Q4_GRB 2
+#endif
+constexpr int kGRB = Q4_GRB;   // rows per warp in the grouped kernels
 constexpr int kGNT = 16;     // pairs per tile in the grouped kernels
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- small helpers
@@ -572,6 +575,75 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
 #pragma unroll
                     for (int t = 0; t < kGNT; ++t)
                         if (t < cnt) out[static_cast<size_t>(pp[t]) * rows + row0 + r] = acc[r][t];
+        }
+    });
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------- STRATA_Q4_SMEM_MOE: shared-memory staged grouped experts, weight reuse across the expert's pairs
+// One block per (row block, expert).  Each warp stages its rows' weight bytes into shared memory once (a burst of independent coalesced
+// uint4 copies: one memory-latency exposure per row) and then computes ALL of the expert's pairs in batches of kGNT against the staged
+// rows, instead of re-reading the weights for every 16-pair tile.  The arithmetic is unchanged bit for bit; for cards without cp.async.
+template <bool DN, bool Q8 = false, int L = 0>
+__global__ void __launch_bounds__(128) k_grouped_sm(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
+                                                    const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
+                                                    const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const void* __restrict__ act,
+                                                    float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+    extern __shared__ __align__(16) uint8_t s_rows[];
+    __shared__ __align__(16) uint32_t s_tab[512];
+    const int e = blockIdx.y;
+    const int cnt_e = exp_cnt[e];
+    if (cnt_e <= 0) return;
+    const int e_glob = layer_base + e;
+    const ExpertDesc d = desc[e_glob];
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[e_glob] : sec4 + d.off;
+    if (!slab) return;
+    const int start0 = exp_start[e];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int code = DN ? d.dn_code : d.gu_code;
+    const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
+    const int row0 = (blockIdx.x * 4 + warp) * kGRB;
+    dispatch_code(code, [&](auto cc) {
+        constexpr int C = decltype(cc)::value;
+        constexpr int SB = sb_bytes(C);
+        const int nsb = K >> 8;
+        const int span = nsb * SB;
+        const int spana = ((span + 15) & ~15) + 16;
+        uint8_t* sbase = s_rows + (warp * kGRB) * spana;
+        const uint8_t* rp[kGRB];
+        fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
+#pragma unroll
+        for (int r = 0; r < kGRB; ++r) {
+            const uint8_t* src = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * span;
+            const int shift = static_cast<int>(reinterpret_cast<uintptr_t>(src) & 15);
+            const uint4* vsrc = reinterpret_cast<const uint4*>(src - shift);
+            uint4* vdst = reinterpret_cast<uint4*>(sbase + r * spana);
+            const int nvec = (shift + span + 15) >> 4;
+            for (int i = lane; i < nvec; i += 32) vdst[i] = vsrc[i];
+            rp[r] = sbase + r * spana + shift;
+        }
+        __syncwarp();
+        for (int j0 = 0; j0 < cnt_e; j0 += kGNT) {
+            const int cnt = min(kGNT, cnt_e - j0);
+            const void* ap[kGNT];
+            int pp[kGNT];
+#pragma unroll
+            for (int t = 0; t < kGNT; ++t) {
+                pp[t] = t < cnt ? perm[start0 + j0 + t] : perm[start0 + j0];
+                const size_t idx_r = static_cast<size_t>(DN ? pp[t] : pp[t] / top_k);
+                if constexpr (Q8) ap[t] = static_cast<const Q8Blk*>(act) + idx_r * static_cast<size_t>(K >> 6);
+                else ap[t] = static_cast<const float*>(act) + idx_r * static_cast<size_t>(K);
+            }
+            float acc[kGRB][kGNT];
+            row_dot<C, Q8, kGRB, kGNT, L>(rp, nsb, ap, cnt, lane, s_tab, acc);
+            if (lane == 0) {
+#pragma unroll
+                for (int r = 0; r < kGRB; ++r)
+                    if (row0 + r < rows)
+#pragma unroll
+                        for (int t = 0; t < kGNT; ++t)
+                            if (t < cnt) out[static_cast<size_t>(pp[t]) * rows + row0 + r] = acc[r][t];
+            }
         }
     });
 }
@@ -1476,6 +1548,18 @@ void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s) {
     k_route<<<1, 1024, sizeof(int) * 2 * w.n_exp, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, kGNT);
 }
 
+
+namespace {
+inline bool smem_moe_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_Q4_SMEM_MOE"); return e != nullptr && std::atoi(e) != 0; }();   // opt-in: shared-staged grouped experts (Pascal latency workaround)
+    return on;
+}
+inline size_t smem_moe_bytes(int K) {
+    return static_cast<size_t>(4) * kGRB * (static_cast<size_t>(K >> 8) * 262 + 32);   // 4 warps x kGRB rows x (nsb x worst-case sb_bytes (code 8) + pad/slack)
+}
+inline bool smem_moe_fits(int K) { return smem_moe_on() && smem_moe_bytes(K) <= 46080; }
+}  // namespace
+
 void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
                 cudaStream_t s) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
@@ -1489,7 +1573,8 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
         }
     }
 #endif
-    (lut_mode() != 0 ? k_grouped<false, false, 1> : k_grouped<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
+    if (smem_moe_fits(D)) (lut_mode() != 0 ? k_grouped_sm<false, false, 1> : k_grouped_sm<false, false, 0>)<<<dim3((2 * I + 4 * kGRB - 1) / (4 * kGRB), w.n_exp), 128, smem_moe_bytes(D), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
+    else (lut_mode() != 0 ? k_grouped<false, false, 1> : k_grouped<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
 }
 
 void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
@@ -1505,7 +1590,8 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
         }
     }
 #endif
-    (lut_mode() != 0 ? k_grouped<true, false, 1> : k_grouped<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
+    if (smem_moe_fits(I)) (lut_mode() != 0 ? k_grouped_sm<true, false, 1> : k_grouped_sm<true, false, 0>)<<<dim3((D + 4 * kGRB - 1) / (4 * kGRB), w.n_exp), 128, smem_moe_bytes(I), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
+    else (lut_mode() != 0 ? k_grouped<true, false, 1> : k_grouped<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
 }
 
 void grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* x, float* gu,

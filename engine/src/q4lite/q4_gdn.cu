@@ -288,7 +288,13 @@ k_bw_gdn_out_norm(const float* __restrict__ z, const float* __restrict__ gamma,
 
 inline bool bw_gdn_split_active() {
     int dev = 0;
-    return cudaGetDevice(&dev) == cudaSuccess && bw::gdn_split_on(dev);
+    if (cudaGetDevice(&dev) == cudaSuccess && bw::gdn_split_on(dev)) return true;
+    static const bool pascal_optin = std::getenv("STRATA_Q4_PASCAL_GDN_SPLIT") != nullptr;   // opt-in: the bit-exact 16-way split decode on cards below sm_70 (cp.async degrades to plain copies; the parallelism win stands)
+    if (pascal_optin && cudaGetDevice(&dev) == cudaSuccess) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) return major < 7;
+    }
+    return false;
 }
 
 // =====================================================================================================================

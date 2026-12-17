@@ -298,6 +298,7 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets, gexec_bp_buckets;
     // Blackwell sm_120 runtime state (all null/inactive when STRATA_BW_Q4=0)
     gpu::Q8Blk *xr_q8 = nullptr, *act_q8 = nullptr;
+    int pf_q8_rows = 0;   // STRATA_Q4_PF_Q8: rows the xr_q8/act_q8 buffers cover (0: the Blackwell window decode cap of 64)
     gpu::BwVheadScratch vhead_sc;
     gpu::BwMoeLru lru;
     bool lru_tried = false;
@@ -594,9 +595,14 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     // Volta sm_70 has +8.9% FP16 prompt-attn baseline KL; skip lossy 7-bit Q8Blk MoE activations on sm_70
     // so Balanced.strata FAST stays inside the +10% Golden KL gate while keeping 2.2x cublasLt prefill.
     const auto& act_bwp = bw::device_profile(opt.device);
-    if ((bw::act_q8_on(opt.device) && !(act_bwp.cc_major == 7 && act_bwp.cc_minor == 0)) || opt.act_q8) {
-        const size_t q8_m = std::min<size_t>(M, 64);
+    static const int pf_q8_rows = [] {
+        const char* e = std::getenv("STRATA_Q4_PF_Q8");   // opt-in lossy dp4a grouped-expert prefill for cards without tensor cores (Pascal): quantised Q8_1 activations, like the Blackwell FAST decode path
+        return e ? std::max(0, std::atoi(e)) : 0;
+    }();
+    if ((bw::act_q8_on(opt.device) && !(act_bwp.cc_major == 7 && act_bwp.cc_minor == 0)) || opt.act_q8 || pf_q8_rows > 0) {
+        const size_t q8_m = std::min<size_t>(M, pf_q8_rows > 0 ? static_cast<size_t>(pf_q8_rows) : 64);
         if (!dalloc(&I.xr_q8, q8_m * (D / 64), "bw xr_q8", err) || !dalloc(&I.act_q8, q8_m * c.top_k * (c.I_moe / 64), "bw act_q8", err)) return false;
+        if (pf_q8_rows > 0) { I.pf_q8_rows = static_cast<int>(q8_m); }
     }
     if (bw::vhead_on(opt.device)) {
         if (!gpu::bw_vhead_scratch_alloc(I.vhead_sc, 16, c.V, err)) return false;
@@ -1578,8 +1584,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 }
             }
 #endif
-            gpu::Q8Blk* q8_in = (I.xr_q8 && N <= 64) ? I.xr_q8 : nullptr;
-            gpu::Q8Blk* q8_act = (I.act_q8 && N <= 64) ? I.act_q8 : nullptr;
+            const int q8_cap = I.pf_q8_rows > 0 ? I.pf_q8_rows : 64;
+            gpu::Q8Blk* q8_in = (I.xr_q8 && N <= q8_cap) ? I.xr_q8 : nullptr;
+            gpu::Q8Blk* q8_act = (I.act_q8 && N <= q8_cap) ? I.act_q8 : nullptr;
             if (specmoeoff::specmoeoff_on() && specmoeoff::exact_mode()) { q8_in = nullptr; q8_act = nullptr; }
             bool moe_win_tc_done = false;
             bool spec_off_done = false;

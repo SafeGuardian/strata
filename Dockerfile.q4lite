@@ -1,0 +1,12 @@
+FROM nvidia/cuda:12.9.2-devel-ubuntu24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates git python3 python3-pip python3-venv ninja-build cmake libzstd-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir cmake ninja
+RUN /venv/bin/cmake -G Ninja -S engine/src/q4lite -B build-q4lite \
+      -DCMAKE_BUILD_TYPE=Release -DQ4LITE_CUDA_ARCH="61" \
+    && /venv/bin/cmake --build build-q4lite --target strata-q4-lite -j "$(nproc)"
+RUN mkdir -p /out && cp build-q4lite/strata-q4-lite /out/ 2>/dev/null || find build-q4lite -name "strata-q4-lite" -exec cp {} /out/ \;
