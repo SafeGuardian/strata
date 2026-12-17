@@ -356,6 +356,61 @@ __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, 
     });
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------- burst-staged decode gemv (Pascal experiment, STRATA_Q4_BURST)
+// Same math as k_gemv, but each warp first copies its rows' weight bytes into shared memory with a burst of independent wide loads,
+// then runs the identical unpack/dot pipeline reading from shared memory. Converts the serial per-superblock DRAM latency chain into one parallel burst.
+template <bool DN, bool Q8, int L = 0>
+__global__ void __launch_bounds__(128) k_gemv_burst(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
+                                                    const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
+    extern __shared__ __align__(16) uint8_t s_dyn[];
+    uint32_t* s_tab = reinterpret_cast<uint32_t*>(s_dyn);
+    uint8_t* s_w = s_dyn + 2048;
+    const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int e = layer_base + idx[p];
+    const ExpertDesc d = desc[e];
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[e] : sec4 + d.off;
+    if (!slab) return;
+    const int code = DN ? d.dn_code : d.gu_code;
+    const size_t a_off = DN ? static_cast<size_t>(p) : static_cast<size_t>(p / top_k);
+    const void* a = Q8 ? static_cast<const void*>(static_cast<const Q8Blk*>(act) + a_off * (K >> 6)) : static_cast<const void*>(static_cast<const float*>(act) + a_off * K);
+    const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
+    const int row0 = (blockIdx.x * 4 + warp) * kRB;
+    dispatch_code(code, [&](auto cc) {
+        constexpr int C = decltype(cc)::value;
+        constexpr int SB = sb_bytes(C);
+        fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
+        const int nsb = K >> 8;
+        const int rowbytes = nsb * SB;
+        const int wrstride = (rowbytes + 31) & ~15;
+        uint8_t* wreg = s_w + warp * kRB * wrstride;
+        const uint8_t* rp[kRB];
+        const uint8_t* srowp[kRB];
+#pragma unroll
+        for (int r = 0; r < kRB; ++r) {
+            rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * rowbytes;
+            const size_t aoff = reinterpret_cast<uintptr_t>(rp[r]) & 15;
+            const uint8_t* abase = rp[r] - aoff;
+            const int total = rowbytes + static_cast<int>(aoff);
+            uint4* dst = reinterpret_cast<uint4*>(wreg + r * wrstride);
+            const int nfull = total >> 4;   // full uint4 chunks strictly inside the needed window
+            for (int i = lane; i < nfull; i += 32) dst[i] = reinterpret_cast<const uint4*>(abase)[i];
+            // tail: the remaining (total - nfull*16) bytes, byte-wise, no read past rp[r]+rowbytes
+            for (int i = nfull * 16 + lane; i < total; i += 32) reinterpret_cast<uint8_t*>(dst)[i] = abase[i];
+            srowp[r] = wreg + r * wrstride + aoff;
+        }
+        __syncwarp();
+        float acc[kRB][1];
+        const void* ap[1] = {a};
+        row_dot<C, Q8, kRB, 1, L>(srowp, nsb, ap, 1, lane, s_tab, acc);
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < kRB; ++r)
+                if (row0 + r < rows) out[static_cast<size_t>(p) * rows + row0 + r] = acc[r][0];
+        }
+    });
+}
+
 // pair p: a = swiglu(gu[p]) / S_xd[e] -> FWHT-128 -> Q8_1 (or float).  grid P, block (I / 128) * 32
 template <bool Q8>
 __global__ void k_act(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, const float* __restrict__ gu, int I, float lim, int post_silu,
@@ -1558,7 +1613,13 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
             const uint8_t* const* slab_ptrs) {
     (void)E;
     const dim3 grid((2 * I + 4 * kRB - 1) / (4 * kRB), N * top_k);
-    if (act_q8) (lut_mode() != 0 ? k_gemv<false, true, 1> : k_gemv<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+    static const int burst = std::getenv("STRATA_Q4_BURST") ? std::atoi(std::getenv("STRATA_Q4_BURST")) : 0;
+    if (burst && N == 1) {
+        const int nsb = D >> 8;
+        const size_t smem = 2048 + static_cast<size_t>(4) * kRB * (((nsb * 262) + 31) & ~15);
+        if (act_q8) (lut_mode() != 0 ? k_gemv_burst<false, true, 1> : k_gemv_burst<false, true, 0>)<<<grid, 128, smem, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+        else (lut_mode() != 0 ? k_gemv_burst<false, false, 1> : k_gemv_burst<false, false, 0>)<<<grid, 128, smem, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+    } else if (act_q8) (lut_mode() != 0 ? k_gemv<false, true, 1> : k_gemv<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
     else (lut_mode() != 0 ? k_gemv<false, false, 1> : k_gemv<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
 }
 
@@ -1572,7 +1633,13 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
             const uint8_t* const* slab_ptrs) {
     (void)E;
     const dim3 grid((D + 4 * kRB - 1) / (4 * kRB), N * top_k);
-    if (act_q8) (lut_mode() != 0 ? k_gemv<true, true, 1> : k_gemv<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+    static const int burst = std::getenv("STRATA_Q4_BURST") ? std::atoi(std::getenv("STRATA_Q4_BURST")) : 0;
+    if (burst && N == 1) {
+        const int nsb = I >> 8;
+        const size_t smem = 2048 + static_cast<size_t>(4) * kRB * (((nsb * 262) + 31) & ~15);
+        if (act_q8) (lut_mode() != 0 ? k_gemv_burst<true, true, 1> : k_gemv_burst<true, true, 0>)<<<grid, 128, smem, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+        else (lut_mode() != 0 ? k_gemv_burst<true, false, 1> : k_gemv_burst<true, false, 0>)<<<grid, 128, smem, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+    } else if (act_q8) (lut_mode() != 0 ? k_gemv<true, true, 1> : k_gemv<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
     else (lut_mode() != 0 ? k_gemv<true, false, 1> : k_gemv<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
 }
 
