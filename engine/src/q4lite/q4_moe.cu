@@ -642,8 +642,8 @@ __global__ void __launch_bounds__(WPB * 32) k_grouped_asm(const uint8_t* __restr
             for (int r = 0; r < kGRB; ++r)
 #pragma unroll
                 for (int jj = 0; jj < 8; ++jj) q[r][jj] = qval<C>(qprep<C>(jj < 4 ? w0[r] : w1[r]), jj & 3);
-            const int tgroups = (cnt + NTG - 1) / NTG;
-            for (int tg = 0; tg < tgroups; ++tg) {
+#pragma unroll
+            for (int tg = 0; tg < kGNT / NTG; ++tg) {
                 // cooperative staging: NTG token rows x 256 fp32 of this superblock
                 for (int i = threadIdx.x; i < NTG * 64; i += blockDim.x) {
                     const int tl = i >> 6, col4 = i & 63;
