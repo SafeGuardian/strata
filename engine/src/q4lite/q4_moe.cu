@@ -584,12 +584,11 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
 // Same math and launch shape as k_grouped, but each superblock's activation slice is staged once per BLOCK cooperatively
 // (groups of kGNTG tokens, 4 KiB per group at 256 fp32 columns) instead of every warp re-reading it from global memory.
 // fp32 activations only; opt-in experiment for cards without cp.async.
-template <bool DN, int L = 0>
-__global__ void __launch_bounds__(128) k_grouped_asm(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
+template <bool DN, int L = 0, int NTG = 4, int WPB = 4>
+__global__ void __launch_bounds__(WPB * 32) k_grouped_asm(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                      const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                      const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const void* __restrict__ act,
                                                      float* __restrict__ out, const uint32_t* __restrict__ e8p) {
-    constexpr int NTG = 4;
     extern __shared__ __align__(16) float s_act[];   // NTG * 256 floats
     __shared__ __align__(16) uint32_t s_tab[512];
     const int tile = blockIdx.y;
@@ -612,7 +611,7 @@ __global__ void __launch_bounds__(128) k_grouped_asm(const uint8_t* __restrict__
     }
     const int code = DN ? d.dn_code : d.gu_code;
     const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
-    const int row0 = (blockIdx.x * 4 + warp) * kGRB;
+    const int row0 = (blockIdx.x * WPB + warp) * kGRB;
     const int idx0 = lane * 8;
     const int g = lane >> 3;
     dispatch_code(code, [&](auto cc) {
@@ -643,8 +642,8 @@ __global__ void __launch_bounds__(128) k_grouped_asm(const uint8_t* __restrict__
             for (int r = 0; r < kGRB; ++r)
 #pragma unroll
                 for (int jj = 0; jj < 8; ++jj) q[r][jj] = qval<C>(qprep<C>(jj < 4 ? w0[r] : w1[r]), jj & 3);
-#pragma unroll
-            for (int tg = 0; tg < kGNT / NTG; ++tg) {
+            const int tgroups = (cnt + NTG - 1) / NTG;
+            for (int tg = 0; tg < tgroups; ++tg) {
                 // cooperative staging: NTG token rows x 256 fp32 of this superblock
                 for (int i = threadIdx.x; i < NTG * 64; i += blockDim.x) {
                     const int tl = i >> 6, col4 = i & 63;
@@ -1666,11 +1665,42 @@ inline size_t smem_moe_bytes(int K) {
     return static_cast<size_t>(4) * kGRB * (static_cast<size_t>(K >> 8) * 262 + 32);   // 4 warps x kGRB rows x (nsb x worst-case sb_bytes (code 8) + pad/slack)
 }
 inline bool smem_moe_fits(int K) { return smem_moe_on() && smem_moe_bytes(K) <= 46080; }
-inline bool smact_moe_on() {
-    static const bool on = [] { const char* e = std::getenv("STRATA_Q4_SMEM_ACT"); return e != nullptr && std::atoi(e) != 0; }();   // opt-in: shared-staged activations (activation-reuse probe)
-    return on;
+inline int smact_moe_ntg() {
+    static const int ntg = [] {
+        const char* e = std::getenv("STRATA_Q4_SMEM_ACT");   // opt-in: shared-staged activations (activation-reuse probe); value = tokens per staging group (4/8/16), any non-zero value enables, defaults to 4
+        if (!e) return 0;
+        const int v = std::atoi(e);
+        if (v >= 100) {
+            const int n = v - 100;
+            return 100 + ((n == 8 || n == 16) ? n : 4);
+        }
+        if (v == 8 || v == 16) return v;
+        return v != 0 ? 4 : 0;
+    }();
+    return ntg;
 }
-constexpr size_t smact_bytes() { return 4 * 256 * sizeof(float); }   // 4 tokens x 256 fp32
+constexpr size_t smact_bytes(int ntg) { return static_cast<size_t>(ntg) * 256 * sizeof(float); }
+template <bool DN, int NTG, int WPB>
+inline void launch_asm_v(const dim3& grid, int lut, cudaStream_t s, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, const int* perm, const int* tile_e,
+                         const int* tile_j, const int* exp_start, const int* exp_cnt, const int* ntiles, int top_k, int rows, int K, int I, const void* act, float* out, const uint32_t* e8p) {
+    dim3 g((grid.x * 4 + WPB - 1) / WPB, grid.y);
+    (lut ? k_grouped_asm<DN, 1, NTG, WPB> : k_grouped_asm<DN, 0, NTG, WPB>)<<<g, WPB * 32, smact_bytes(NTG), s>>>(sec4, desc, layer_base, slab_ptrs, perm, tile_e, tile_j, exp_start, exp_cnt, ntiles, top_k, rows, K, I, act, out, e8p);
+}
+template <bool DN>
+inline void launch_asm(const dim3& grid, int ntg, int lut, cudaStream_t s, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, const int* perm, const int* tile_e,
+                       const int* tile_j, const int* exp_start, const int* exp_cnt, const int* ntiles, int top_k, int rows, int K, int I, const void* act, float* out, const uint32_t* e8p) {
+    const int wpb = ntg >= 100 ? 8 : 4;
+    const int n = ntg >= 100 ? ntg - 100 : ntg;
+    if (wpb == 8) {
+        if (n == 8) launch_asm_v<DN, 8, 8>(grid, lut, s, sec4, desc, layer_base, slab_ptrs, perm, tile_e, tile_j, exp_start, exp_cnt, ntiles, top_k, rows, K, I, act, out, e8p);
+        else if (n == 16) launch_asm_v<DN, 16, 8>(grid, lut, s, sec4, desc, layer_base, slab_ptrs, perm, tile_e, tile_j, exp_start, exp_cnt, ntiles, top_k, rows, K, I, act, out, e8p);
+        else launch_asm_v<DN, 4, 8>(grid, lut, s, sec4, desc, layer_base, slab_ptrs, perm, tile_e, tile_j, exp_start, exp_cnt, ntiles, top_k, rows, K, I, act, out, e8p);
+    } else {
+        if (n == 8) launch_asm_v<DN, 8, 4>(grid, lut, s, sec4, desc, layer_base, slab_ptrs, perm, tile_e, tile_j, exp_start, exp_cnt, ntiles, top_k, rows, K, I, act, out, e8p);
+        else if (n == 16) launch_asm_v<DN, 16, 4>(grid, lut, s, sec4, desc, layer_base, slab_ptrs, perm, tile_e, tile_j, exp_start, exp_cnt, ntiles, top_k, rows, K, I, act, out, e8p);
+        else launch_asm_v<DN, 4, 4>(grid, lut, s, sec4, desc, layer_base, slab_ptrs, perm, tile_e, tile_j, exp_start, exp_cnt, ntiles, top_k, rows, K, I, act, out, e8p);
+    }
+}
 }  // namespace
 
 void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
@@ -1686,7 +1716,7 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
         }
     }
 #endif
-    if (smact_moe_on()) (lut_mode() != 0 ? k_grouped_asm<false, 1> : k_grouped_asm<false, 0>)<<<grid, 128, smact_bytes(), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
+    if (smact_moe_ntg()) launch_asm<false>(grid, smact_moe_ntg(), lut_mode() != 0 ? 1 : 0, s, sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
     else if (smem_moe_fits(D)) (lut_mode() != 0 ? k_grouped_sm<false, false, 1> : k_grouped_sm<false, false, 0>)<<<dim3((2 * I + 4 * kGRB - 1) / (4 * kGRB), w.n_exp), 128, smem_moe_bytes(D), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
     else (lut_mode() != 0 ? k_grouped<false, false, 1> : k_grouped<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
 }
@@ -1704,7 +1734,7 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
         }
     }
 #endif
-    if (smact_moe_on()) (lut_mode() != 0 ? k_grouped_asm<true, 1> : k_grouped_asm<true, 0>)<<<grid, 128, smact_bytes(), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
+    if (smact_moe_ntg()) launch_asm<true>(grid, smact_moe_ntg(), lut_mode() != 0 ? 1 : 0, s, sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
     else if (smem_moe_fits(I)) (lut_mode() != 0 ? k_grouped_sm<true, false, 1> : k_grouped_sm<true, false, 0>)<<<dim3((D + 4 * kGRB - 1) / (4 * kGRB), w.n_exp), 128, smem_moe_bytes(I), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
     else (lut_mode() != 0 ? k_grouped<true, false, 1> : k_grouped<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
 }
