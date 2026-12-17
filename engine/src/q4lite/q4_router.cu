@@ -268,6 +268,124 @@ __global__ void __launch_bounds__(256) k_router_bf16(const uint16_t* __restrict_
     if (threadIdx.x == 0) *ctr = 0;
 }
 
+#if !defined(STRATA_USE_HIP)
+// Opt-in single-token launch geometry. Preserve the existing FP32/BF16
+// warp dot and serial top-k math; keep the old multi-token kernels unchanged.
+// A 160-expert router has 21 CTAs at 8 warps, 41 at 4 and 81 at 2.
+template <int WPB, bool BF16>
+__global__ void __launch_bounds__(WPB * 32) k_pascal_router_warps(
+        const void* __restrict__ gate, const float* __restrict__ x,
+        const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
+        float* __restrict__ logits, float* __restrict__ sg,
+        int* __restrict__ out_idx, float* __restrict__ out_w,
+        unsigned int* __restrict__ ctr, bool fast) {
+    static_assert(WPB == 2 || WPB == 4, "unsupported router geometry");
+    __shared__ int is_last;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * WPB + warp;
+    if (row < E) {
+        float v;
+        if constexpr (BF16) {
+            float dot[1];
+            row_dot_bf16_nt<1>(static_cast<const uint16_t*>(gate) + static_cast<size_t>(row) * D, x, D, 1, lane, fast, dot);
+            v = dot[0];
+        } else {
+            v = row_dot_f32(static_cast<const float*>(gate) + static_cast<size_t>(row) * D, x, D, lane, fast);
+        }
+        if (lane == 0) {
+            logits[row] = v;
+            // Publish each writer's store before its block issues a ticket.
+            __threadfence();
+        }
+    } else if (row == E) {
+        const float v = row_dot_f32(sgw, x, D, lane, fast);
+        if (lane == 0) {
+            *sg = v;
+            __threadfence();
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0)
+        is_last = (atomicAdd(ctr, 1u) == gridDim.x - 1) ? 1 : 0;
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+    if (warp != 0) return;
+
+    // Exact operation order of the single-token FP32 / BF16 router.
+    float p[8];
+    float m = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        p[i] = (i * 32 + lane < E) ? __ldcg(logits + i * 32 + lane) : -INFINITY;
+        m = fmaxf(m, p[i]);
+    }
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+    float ssum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
+    ssum = warp_sum(ssum);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
+    float chosen[16];
+    int cidx[16];
+    float csum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float bv = -1.0f;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = i * 32 + lane;
+            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
+        }
+        float mv = bv;
+        int mi = bi;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        chosen[k] = mv;
+        cidx[k] = mi;
+        csum += mv;
+        if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
+    }
+    if (lane == 0) {
+        for (int k = 0; k < top_k; ++k) {
+            out_idx[k] = cidx[k];
+            out_w[k] = norm_topk ? chosen[k] / csum : chosen[k];
+        }
+        // No other block can still issue a ticket: only the last CTA gets here.
+        *ctr = 0;
+    }
+}
+
+inline int pascal_router_warps() {
+    static const int n = [] {
+        const char* e = std::getenv("STRATA_Q4_PASCAL_ROUTER_WARPS");
+        const int value = e ? std::atoi(e) : 0;
+        return value == 4 || value == 2 ? value : 0;
+    }();
+    return n;
+}
+
+template <bool BF16>
+bool launch_pascal_router(const void* gate, const float* x, const float* sgw, int E, int D,
+                          int top_k, bool norm_topk, int N, float* logits, float* sg,
+                          int* idx, float* w, unsigned int* ctr, bool fast, cudaStream_t s) {
+    const int wpb = pascal_router_warps();
+    if (!wpb || N != 1 || E <= 0 || E > 256 || E % 8 != 0 ||
+        D <= 0 || D % (BF16 ? 256 : 128) != 0 || top_k <= 0 || top_k > E || top_k > 16) return false;
+    if (wpb == 4)
+        k_pascal_router_warps<4, BF16><<<E / 4 + 1, 128, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast);
+    else
+        k_pascal_router_warps<2, BF16><<<E / 2 + 1, 64, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast);
+    return true;
+}
+#endif
+
 template <int NT>
 __global__ void __launch_bounds__(256) k_gemv_bf16_pair(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int rows_each, int D, int N,
                                                         const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast) {
@@ -309,11 +427,17 @@ bool router_fused_ok_halo(int E, int D, int top_k, int N) { return E % 8 == 0 &&
 
 void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
+#if !defined(STRATA_USE_HIP)
+    if (launch_pascal_router<false>(gate, x, sgw, E, D, top_k, norm_topk, N, logits, sg, idx, w, ctr, fast, s)) return;
+#endif
     k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast);
 }
 
 void router_fused_bf16(const uint16_t* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
+#if !defined(STRATA_USE_HIP)
+    if (launch_pascal_router<true>(gate, x, sgw, E, D, top_k, norm_topk, N, logits, sg, idx, w, ctr, fast, s)) return;
+#endif
     if (N == 1) k_router_bf16<1><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
     else if (N == 2) k_router_bf16<2><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
     else if (N == 3) k_router_bf16<3><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);

@@ -459,6 +459,80 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_f(const float* __restrict__ t
     }
 }
 
+#if !defined(STRATA_USE_HIP)
+// Experimental single-token Pascal path. Compute SiLU + FWHT once (using the
+// existing exact FP32 helper), not once per output CTA. Each warp then loads
+// its 8 transformed activations once, reusing them across DPB/2 output rows.
+// Same lane/row mapping, weight unpacking, warp reduction and branch summation
+// as k_hc_up_mix / k_hc_up_mix_f; no quantization or cross-warp reduction changes.
+template <bool FILE, int DPB>
+__global__ void __launch_bounds__(256) k_hc_up_mix_cached_pascal(
+        const float* __restrict__ trot, const int8_t* __restrict__ qu,
+        const float* __restrict__ epu, const uint8_t* __restrict__ wu,
+        const float* __restrict__ hn, int hc, int D, float* __restrict__ x) {
+    static_assert(DPB == 2 || DPB == 4, "unsupported HC tile");
+    __shared__ float part[DPB * 4];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int c = warp & 3, pj = warp >> 2;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const float4* xp = reinterpret_cast<const float4*>(trot + idx0);
+    const float4 xa = xp[0], xb = xp[1];
+    const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+    for (int it = 0; it < DPB / 2; ++it) {
+        const int d = blockIdx.x * DPB + it * 2 + pj;
+        const int row = c * D + d;
+        uint32_t ww[2];
+        float eff;
+        if constexpr (FILE) {
+            ld_s8f(wu + static_cast<size_t>(row) * 262, g, idx0, ww, eff);
+        } else {
+            eff = epu[static_cast<size_t>(row) * 4 + g];
+            const uint2 w = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+            ww[0] = w.x;
+            ww[1] = w.y;
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            sum += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+        float acc = eff * sum;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) part[(it * 2 + pj) * 4 + c] = sigmoidf_(acc) * hn[static_cast<size_t>(c) * D + d];
+    }
+    __syncthreads();
+    if (threadIdx.x < DPB) {
+        float sum = 0.0f;
+        for (int cc = 0; cc < 4; ++cc) sum += part[threadIdx.x * 4 + cc];
+        x[blockIdx.x * DPB + threadIdx.x] = sum / static_cast<float>(hc);
+    }
+}
+
+inline int pascal_hc_up_dpb() {
+    static const int dpb = [] {
+        const char* e = std::getenv("STRATA_Q4_PASCAL_HC_UP");
+        const int n = e ? std::atoi(e) : 0;
+        return n == 4 ? 4 : (n == 2 || n == 1 ? 2 : 0);
+    }();
+    return dpb;
+}
+
+template <bool FILE>
+bool launch_hc_up_cached_pascal(const float* t, const int8_t* qu, const float* epu,
+                                const uint8_t* wu, const float* hn, int hc, int D, int rank,
+                                int N, float* rot_scratch, float* x, cudaStream_t s) {
+    const int dpb = pascal_hc_up_dpb();
+    if (!dpb || N != 1 || hc != 4 || D != 2048 || rank != 256) return false;
+    // The down/inject launch on this same stream is done with rot_scratch.
+    // Its first 256 floats are now available; no new allocation or host sync.
+    hc_down_act_rot_prefill(t, N, rank, hc, rot_scratch, nullptr, s);
+    if (dpb == 4) k_hc_up_mix_cached_pascal<FILE, 4><<<D / 4, 256, 0, s>>>(rot_scratch, qu, epu, wu, hn, hc, D, x);
+    else k_hc_up_mix_cached_pascal<FILE, 2><<<D / 2, 256, 0, s>>>(rot_scratch, qu, epu, wu, hn, hc, D, x);
+    return true;
+}
+#endif
+
 // STRATA_RDNA23: N = 1..16 wire-format split2 (w_down + w_inj reading weights once across N tokens, RB rows per block)
 template <int NT, int RB>
 __global__ void __launch_bounds__(128) k_s8_split2f_nt(const uint8_t* __restrict__ wa, int rows_a, const uint8_t* __restrict__ wb, int rows_b, int K, const float* __restrict__ x,
@@ -892,6 +966,9 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         case 16: run_split2<16>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
         default: run_split2<16>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
     }
+#if !defined(STRATA_USE_HIP)
+    if (launch_hc_up_cached_pascal<false>(t, q_up, e_up, nullptr, hn, hc, D, rank, N, rot, x, s)) return;
+#endif
     const float inv_hc = 1.0f / static_cast<float>(hc);
 #if defined(STRATA_USE_HIP)
     static const bool hip_verify_n = strata::core::q4_arch_flag("STRATA_Q4_HC_DPB");
@@ -932,6 +1009,9 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
     k_hc_norm_rot<<<dim3(hc, 1), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     const int K = hc * D;
     k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
+#if !defined(STRATA_USE_HIP)
+    if (launch_hc_up_cached_pascal<true>(t, nullptr, nullptr, w_up, hn, hc, D, rank, 1, rot, x, s)) return;
+#endif
     k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
 }
 bool hc_fused_ok_halo(int hc, int D, int rank, int K, int N) { return hc == 4 && D == 2048 && rank == 256 && K == hc * D && N >= 1 && N <= 64; }
