@@ -48,6 +48,8 @@ constexpr unsigned kFull = 0xFFFFFFFFu;
 #ifndef Q4_SB_UNROLL
 #if defined(STRATA_USE_HIP)
 #define Q4_SB_UNROLL 2   // HIP: plain decode on the R9700 87.1 tok/s at 2, 83.9 at 8 (unroll 1: 86.9; 4 rows per warp 86.3)
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 70
+#define Q4_SB_UNROLL 4   // Pascal (sm_61, Tesla P40): spec K=1 57.3-57.5 tok/s at 4 vs 55.8 at 8 (profiled runs, qwen4-35b-a3b); unroll is device-only, host pass never reads it
 #else
 #define Q4_SB_UNROLL 8
 #endif
