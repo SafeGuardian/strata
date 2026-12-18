@@ -106,3 +106,33 @@ The built-in spec profile combines prefill and verify. On the greedy SpecDecoder
 Start with DIRECT, DELTA, IN and OUT unset. Then repeat with individual switches and fresh output files. Capture one prompt and one depth per file. The reader requires IDENTICAL and one complete, consistent GDN record per round. It skips the first two windows by default. Per-stage medians need not sum to the median total.
 
 Each record sums CUDA event intervals across only the GDN layers in one linear window. qkv_z and ab are the input projections. core includes gates, copies, convolution, recurrence and normalization. fwht and out cover the output transform and projection. commit covers GDN history and state updates only. Timing adds events and synchronization, so measure tokens/s in a separate unprofiled process.
+
+## Paired check against the deployed v18 flags
+
+Use an isolated P40 and the same v18 executable for both arms. No engine rebuild is needed if v18 already includes GDN, HC and draft dispatch markers. The runner sets the flags in child processes only. It never touches the serving container. Run inside the benchmark environment where Python can launch the engine directly. Set ENGINE, MODEL, PLE, MTP and IDS to paths visible there. Use one prompt in the same format as the engine's --ids-file. Keep the same environment for both arms.
+
+```bash
+export STRATA_Q4_SMEM_ACT=8
+for variant in prod-hc1 prod-o2d; do
+    python3 tools/bench_p40_gdn.py --pair "$variant" --repeat 4 --telemetry \
+        --out-dir "paired-$variant" -- "$ENGINE" --model "$MODEL" --ple-gguf "$PLE" \
+        --mtp "$MTP" --spec 1 --max-context 32768 --kv int8 --ids-file "$IDS" --gen 256 || exit 1
+done
+```
+
+Each pair compares control A (GDN_IN=3, DRAFT=3, DRAFT_HEAD=2) with B. Four pairs run AB BA AB BA. The runner requires active draft and GDN dispatch, HC dispatch when requested, IDENTICAL, and the same complete output ID digest. It rejects --profile. Use a fresh output directory for each run.
+
+| Pair | Change from A |
+|---|---|
+| prod-hc1 | HC_WIN=1 |
+| prod-o2d | OUT=2 and DELTA=1 |
+| prod-out2 | OUT=2 alone |
+| prod-delta | DELTA=1 alone |
+| prod-in4 | Replace IN=3 with IN=4 |
+| prod-o2d-hc1 | OUT=2, DELTA=1 and HC_WIN=1 |
+
+Use prod-out2 and prod-delta to isolate any repeatable regression in prod-o2d. Confirm a winner separately with --gen 2048 and a representative nonrepeating prompt.
+
+The optional --telemetry flag requires nvidia-smi on PATH. It writes one CSV per run at 500 ms intervals with device index, clocks, temperature, power, P-state and GPU utilization. Inspect the CSV for the selected GPU. It spans load, prefill and both decode phases. The program does not infer a throttle reason from these samples.
+
+summary.json retains every pair, including slow runs. The runner withholds a recommendation if the ratio of larger to smaller plain throughput exceeds 1.02 or initial prefill duration exceeds 1.03 in any pair. These are screening thresholds because the window flags should leave these phases alone. With stable controls the existing rule requires three or more positive pairs and at least 1% median paired gain. A short, repetitive sequence is useful for regression checks. Always check actual workloads separately.
