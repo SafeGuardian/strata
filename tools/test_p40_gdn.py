@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from profile_p40_gdn import summarize
-from bench_p40_gdn import FLAGS, main, parse, recommendation
+from bench_p40_gdn import FLAGS, HC_FLAG, main, parse, recommendation
 
 LOG = """prompt 0 (3 tokens): prefill 0.01 s; plain decode 8 tokens 1.00 s (7.00 tok/s)
   spec K=1: 8 tokens, 4 rounds (1.75 tok/round), decode 0.50 s (14.00 tok/s; verify 125.0 ms/round, mtp 0.0 ms/round, launch 0.0 ms/round), prefill+mtp 0.01 s -> IDENTICAL
@@ -66,6 +66,40 @@ class BenchTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse(log, f"out{3-mode}", 8)
 
+    def test_hc_dispatch(self):
+        for k in (1, 2, 3):
+            for mode in (1, 2, 3):
+                marker = f"p40-hc dispatch n={k+1} mode={mode} device=0\n"
+                log = marker + LOG.replace("K=1", f"K={k}")
+                case = f"hc{mode}"
+                self.assertEqual(parse(log, case, 8)["k"], k)
+                for bad in (log.replace(marker, ""), log.replace(f"mode={mode}", "mode=0"),
+                            log.replace(f"n={k+1} ", "n=1 "), log + "p40-gdn dispatch n=2"):
+                    with self.assertRaises(ValueError):
+                        parse(bad, case, 8)
+                with self.assertRaises(ValueError):
+                    parse(log, "base", 8)
+
+    def test_hc_matrix(self):
+        seen = []
+
+        def engine(cmd, env, stdout, stderr):
+            self.assertTrue(all(env[key] == "0" for key in FLAGS))
+            mode = env[HC_FLAG]
+            seen.append(mode)
+            marker = f"p40-hc dispatch n=2 mode={mode} device=0\n" if mode != "0" else ""
+            stdout.write((marker + LOG).encode())
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "hc"
+            argv = ["bench", "--case", "hc1", "--case", "hc2", "--case", "hc3", "--out-dir", str(path),
+                    "--", "engine", "--gen", "8", "--mtp", "draft", "--spec", "1", "--ids", "1,2,3"]
+            with patch.object(sys, "argv", argv), patch.dict(os.environ, dict.fromkeys(FLAGS + (HC_FLAG,), "2")), \
+                    patch.object(subprocess, "run", engine), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(), 0)
+            self.assertEqual(seen, ["0", "1", "2", "3"])
+
     def test_recommendation(self):
         def choose(*values):
             return recommendation({"base": [{"spec_tps": 60}] * len(values),
@@ -79,6 +113,7 @@ class BenchTests(unittest.TestCase):
         seen = []
 
         def engine(cmd, env, stdout, stderr):
+            self.assertEqual(env[HC_FLAG], "0")
             flags = tuple(env[k] for k in FLAGS)
             seen.append(flags)
             self.assertNotIn("STRATA_Q4_PASCAL_GDN_SPLIT", env)

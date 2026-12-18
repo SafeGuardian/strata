@@ -18,6 +18,8 @@
 #include <cstdlib>
 #if !defined(STRATA_USE_HIP)
 #include <cuda_fp16.h>
+#include "q4_model.hpp"
+#include <cstdio>
 #endif
 
 namespace strata::q4lite::gpu {
@@ -460,6 +462,8 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_f(const float* __restrict__ t
 }
 
 #if !defined(STRATA_USE_HIP)
+#include "q4_hc_pascal_win.inc"
+
 // Experimental single-token Pascal path. Compute SiLU + FWHT once (using the
 // existing exact FP32 helper), not once per output CTA. Each warp then loads
 // its 8 transformed activations once, reusing them across DPB/2 output rows.
@@ -967,6 +971,7 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         default: run_split2<16>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
     }
 #if !defined(STRATA_USE_HIP)
+    if (hc_win_pascal(t, q_up, e_up, hn, hc, D, rank, N, rot, x, s)) return;
     if (launch_hc_up_cached_pascal<false>(t, q_up, e_up, nullptr, hn, hc, D, rank, N, rot, x, s)) return;
 #endif
     const float inv_hc = 1.0f / static_cast<float>(hc);

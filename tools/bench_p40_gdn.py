@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare sm_61 GDN window experiments using a single greedy prompt."""
+"""Compare sm_61 GDN and HC window experiments using a single greedy prompt."""
 import argparse
 import hashlib
 import json
@@ -17,6 +17,8 @@ CASES = {
     "combo1": (1, 1, 1, 0), "combo2": (1, 1, 2, 0),
     "out1": (0, 0, 0, 1), "out2": (0, 0, 0, 2),
 }
+HC_FLAG = "STRATA_Q4_PASCAL_HC_WIN"
+HC_CASES = {"hc1": 1, "hc2": 2, "hc3": 3}
 PLAIN = re.compile(r"prompt \d+ \((\d+) tokens\): prefill ([\d.]+) s; plain decode (\d+) tokens [\d.]+ s \(([\d.]+) tok/s\)")
 SPEC = re.compile(r"spec K=(\d+): (\d+) tokens, (\d+) rounds \(([\d.]+) tok/round\), decode [\d.]+ s \(([\d.]+) tok/s;[^\n]+ -> IDENTICAL[ \t]*$", re.M)
 ACCEPT = re.compile(r"acceptance per step: step1 ([\d.]+) \((\d+)/(\d+)\)")
@@ -35,11 +37,18 @@ def parse(log, case, count):
         raise ValueError("incomplete token sequence")
     if min(int(rounds), int(acc[3]), float(rate), float(plain_rate)) <= 0:
         raise ValueError("no valid MTP rounds or throughput")
-    direct, delta, projection, output = CASES[case]
+    if case in HC_CASES:
+        marker = f"p40-hc dispatch n={int(k)+1} mode={HC_CASES[case]} device="
+        if marker not in log:
+            raise ValueError(f"missing active path: {marker}")
+    elif "p40-hc dispatch" in log:
+        raise ValueError("unexpected HC experiment")
+    gdn_case = "base" if case in HC_CASES else case
+    direct, delta, projection, output = CASES[gdn_case]
     expected = f"p40-gdn dispatch n={int(k)+1} direct={direct} delta={delta} in={projection} out={output} "
-    if case != "base" and expected not in log:
+    if gdn_case != "base" and expected not in log:
         raise ValueError(f"missing active path: {expected}")
-    if case == "base" and "p40-gdn dispatch" in log:
+    if gdn_case == "base" and "p40-gdn dispatch" in log:
         raise ValueError("unexpected GDN experiment in baseline")
     return dict(prompt=int(prompt), prefill_s=float(prefill), plain_tps=float(plain_rate),
                 k=int(k), rounds=int(rounds), tokens_per_round=float(tpr), spec_tps=float(rate),
@@ -62,7 +71,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--repeat", type=int, default=1)
-    parser.add_argument("--case", action="append", choices=list(CASES)[1:])
+    parser.add_argument("--case", action="append", choices=list(CASES)[1:] + list(HC_CASES))
     parser.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
@@ -84,7 +93,9 @@ def main():
     samples = {case: [] for case in cases}
     for i in range(args.repeat):
         for case in (cases if i % 2 == 0 else cases[::-1]):
-            settings = dict(zip(FLAGS, map(str, CASES[case])))
+            gdn_case = "base" if case in HC_CASES else case
+            settings = dict(zip(FLAGS, map(str, CASES[gdn_case])))
+            settings[HC_FLAG] = str(HC_CASES.get(case, 0))
             env = {**os.environ, **settings}
             env.pop("STRATA_Q4_PASCAL_GDN_SPLIT", None)  # legacy toggle checks presence, including "0"
             for key in ("STRATA_Q4_PASCAL_GDN_PROF", "STRATA_Q4_PROFILE", "STRATA_Q4_WINOVL"):
