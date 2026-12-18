@@ -1,0 +1,49 @@
+# Q4 Lite GDN window experiments on Pascal
+
+Based on Devin's v13 micro-grouping commit fbc9af75. The earlier head and draft experiments are on a separate branch. This change leaves MoE and the MTP policy alone. No P40 speedup or GPU parity is assumed.
+
+All switches default to off. Set before starting the process. The mixer checks CUDA sm_61, D=2048, 16 key heads, 32 value heads, width 128, conv length 4 and FP32 state. Use linear windows N=2,3,4.
+
+| Switch | Value | Effect |
+|---|---|---|
+| STRATA_Q4_PASCAL_GDN_DIRECT | 1 | Project directly into the layer's retained QKV and Z buffers. With DELTA, only QKV goes directly to its retained buffer. |
+| STRATA_Q4_PASCAL_GDN_DELTA | 1 | Save per-column delta and per-head decay during split verify, then update the state for exactly the device-selected prefix. |
+| STRATA_Q4_PASCAL_GDN_IN | 1 or 2 | Launch QKV and Z together, with one or two rows per warp and compile-time N. Requires both matrices in native S6_K and aligned FP32 activations. Falls back for packed and Halo Q8 paths. |
+
+DELTA uses the old Z copy space. Normalization still reads the original Z. Verify leaves history and state untouched. Commit reads the accepted count directly on GPU, using a straight-line recurrence for the full window and a shorter path for partial acceptance. Zero keeps both history and state unchanged. Greedy MTP always keeps at least the seed token. The update still reads and writes the full state. The saved work is the second key-state dot product, reduction and exponential. No extra persistent device allocation or host synchronization.
+
+## Check correctness first
+
+Build the regular v13 engine with the same CUDA 12.x settings used for the baseline. For a standalone Linux CUDA check from the repository root, use the same GPU in a separate process.
+
+```bash
+inc=$(mktemp -d)
+mkdir -p "$inc/strata/core"
+echo '#include "strata/core/geometries/q4_lite.hpp"' >"$inc/strata/core/geometry_selected.hpp"
+nvcc -std=c++17 -arch=sm_61 -O3 -DSTRATA_GDN_PAIR_GROUPED=1 \
+    -I"$inc" -Iengine/include -Iengine/src/ling32 -Iengine/src/q4lite -Iengine/src \
+    --expt-extended-lambda --expt-relaxed-constexpr -Xcompiler=-ffunction-sections -Xlinker=--gc-sections \
+    tools/test_p40_gdn.cu engine/src/q4lite/q4_gdn.cu engine/src/kernels/cuda/verify_kernels.cu \
+    -o "$inc/parity"
+"$inc/parity"
+python3 tools/test_p40_gdn.py
+```
+
+The CUDA check compares both projections against Ling row_dot and checks verify output, pre-commit immutability, history and state byte-for-byte against the stock path. It exercises every keep from 0 to N via graph replay and eager commit. The Python tests use synthetic benchmark logs only.
+
+## Time the full round
+
+Use the same model, MTP, PLE, one real prompt (one line of comma-separated IDs) and clock settings for all candidates. Disable micro-grouping and other experiments for the isolated v13 baseline. Keep the same extra engine arguments as the baseline.
+
+```bash
+unset STRATA_Q4_MGROUP STRATA_Q4_WINOVL STRATA_Q4_PASCAL_GDN_SPLIT
+python3 tools/bench_p40_gdn.py --out-dir gdn-k1 --repeat 1 -- \
+    "$ENGINE" --model "$MODEL" --ple-gguf "$PLE" --mtp "$MTP" \
+    --prompts "$PROMPT" --spec 1 --gen 512
+```
+
+This screens base, direct, delta, in1, in2, both (direct + delta), combo1 and combo2 (both + IN). Repeat with fresh directories and depths 2 and 3. To confirm finalists, use e.g. `--case delta --case combo1 --repeat 3` before `--` and 2048 generated tokens. Base is included automatically. Other environment options are inherited. The runner removes the legacy Pascal split flag even if set to zero.
+
+Each log must show identical plain and speculative IDs, full generation length, the requested depth, and the same output ID digest as base. The first GDN window dispatch message for each N records the selected path, not a count of graph replays. A missing requested dispatch fails the run. The runner alternates order and writes summary.json. It suggests a candidate only after at least three repeats with every paired comparison positive and median gain at least 1%. This is a screening heuristic. Confirm on another prompt. No settings are applied automatically.
+
+Profile separately. The engine's GDN section includes projections and verify. Commit comes later. Check total round time, acceptance and token throughput together.

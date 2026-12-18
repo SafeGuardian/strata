@@ -2,6 +2,9 @@
 // q4_lite geometry with STRATA_GDN_PAIR_GROUPED; this file adds the small glue kernels whose contract differs from the GGUF engine's (gates from raw projections,
 // a prefill-form conv + silu + l2 kernel, the gated norm of the chunk path).  Plain CUDA: no tensor cores, no PTX, warp size 32 only in the reductions.
 #include "q4_gdn.hpp"
+#if !defined(STRATA_USE_HIP)
+#include "q4_gdn_pascal.cuh"
+#endif
 #include "q4_arch_switches.hpp"
 #include "q4_gdn_tc.hpp"
 #include "q4_bw.hpp"
@@ -162,12 +165,17 @@ __device__ __forceinline__ void bw_gdn_cp_wait() {
 #endif
 }
 
-template <bool OUT, bool WRITE_STATE>
+inline bool save_delta(const GdnShape& s, const GdnState& st, const GdnVerifyBuf& vb, int n) {
+    static_assert(4 * (4096 + 32) <= kGdnVerifyMax * 4096, "window scratch too small");
+    return vb.pascal_delta && st.S && !st.S_bf16 && vb.z && s.hk == 16 && s.hv == 32 && s.S == 128 && n >= 2 && n <= 4;
+}
+
+template <bool OUT, bool WRITE_STATE, bool SAVE_DELTA = false>
 __global__ void __launch_bounds__(32)
 k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                     const float* __restrict__ gate, const float* __restrict__ beta,
                     float* __restrict__ y, int h_k, int h_v, int T,
-                    const int32_t* __restrict__ n_keep) {
+                    const int32_t* __restrict__ n_keep, float* __restrict__ saved = nullptr) {
     const int n = n_keep ? *n_keep : T;
     if (n <= 0) return;
     __shared__ __align__(16) float sk[2][S];
@@ -226,6 +234,13 @@ k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, i
         const float kv3 = __shfl_sync(0xffffffffu, kv, lc + 24);
         const float kv_col = ((kv0 + kv1) + kv2) + kv3;
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[static_cast<size_t>(t) * h_v + head];
+        if constexpr (SAVE_DELTA) {
+            // rg=0 owns all 128 columns across the 16 CTAs of this head.
+            if (rg == 0) {
+                saved[t * value_dim + head * S + col] = delta;
+                if (col == 0) saved[T * value_dim + t * h_v + head] = g;
+            }
+        }
         if constexpr (!OUT) {
 #pragma unroll
             for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
@@ -594,6 +609,7 @@ bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& o, int max_n
     o.beta = (float*) p; p += al16(n * s.hv * 4);
     o.z = (float*) p;
     o.n = 0;
+    o.pascal_delta = false;
     o.cap = cap;
     return true;
 }
@@ -826,7 +842,7 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
         state_f32 = sc.S_tmp;
     }
     gates(s, w, a, b, vb.gate, vb.beta, N, stream);
-    cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    if (qkv != vb.qkv) cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     if (N <= kGdnVerifyMax) {
         K::gdn_conv_l2_multi(st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps, N, stream);     // history NOT written
     } else {
@@ -834,6 +850,15 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
             st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps);                                 // history NOT written
     }
 #if !defined(STRATA_USE_HIP)
+    if (save_delta(s, st, vb, N)) {
+        // Keep z live for normalization. The saved updates occupy the spare vb.z buffer.
+        if (z == vb.z) return fail(err, "gdn_verify: z aliases Pascal delta scratch");
+        k_bw_gdn_step_split<true, false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
+            st.S, vb.h, C, vb.gate, vb.beta, y, s.hk, s.hv, N, nullptr, vb.z);
+        k_bw_gdn_out_norm<<<dim3((unsigned)s.hv, (unsigned)N), S, 0, stream>>>(z, w.norm, kEps, y, s.hv);
+        vb.n = N;
+        return launch_ok(err, "gdn_verify(pascal delta)");
+    }
     if (bw_gdn_split_active()) {
         k_bw_gdn_step_split<true, false><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
             st.S, vb.h, C, vb.gate, vb.beta, y, s.hk, s.hv, N, nullptr);
@@ -844,7 +869,7 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     }
 #endif
     if (N > kGdnVerifyMax) return fail(err, "gdn_verify: wide window requires Blackwell split GDN");
-    cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    if (z != vb.z) cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     K::gdn_step_norm_multi(state_f32, vb.h, C, vb.gate, vb.beta, z, w.norm, kEps, y, s.hk, s.hv, N, nullptr, stream);   // state NOT written
     vb.n = N;
     return launch_ok(err, "gdn_verify");
@@ -870,6 +895,10 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
         k_bw_gdn_conv_commit_lin<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, vb.qkv, C, keep_dev);
     }
 #if !defined(STRATA_USE_HIP)
+    if (save_delta(s, st, vb, n)) {
+        p40_gdn::commit(st.S, vb.h, vb.z, n, keep_dev, stream);
+        return launch_ok(err, "gdn_commit_dev(pascal delta)");
+    }
     if (bw_gdn_split_active()) {
         k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
             st.S, vb.h, C, vb.gate, vb.beta, nullptr, s.hk, s.hv, n, keep_dev);
@@ -900,6 +929,11 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     set_keep(sc, n_keep, stream);
     K::gdn_conv_commit(st.hist, vb.qkv, C, sc.keep, stream);
 #if !defined(STRATA_USE_HIP)
+    if (save_delta(s, st, vb, vb.n)) {
+        p40_gdn::commit(st.S, vb.h, vb.z, vb.n, sc.keep, stream);
+        vb.n = 0;
+        return launch_ok(err, "gdn_commit(pascal delta)");
+    }
     if (bw_gdn_split_active()) {
         k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
             st.S, vb.h, C, vb.gate, vb.beta, nullptr, s.hk, s.hv, vb.n, sc.keep);

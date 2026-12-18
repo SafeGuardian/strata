@@ -9,6 +9,10 @@
 #include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_gdn.hpp"
+#if !defined(STRATA_USE_HIP)
+#include "q4_gdn_pascal_in.cuh"
+#include <cstdlib>
+#endif
 #include "q4_halo.hpp"
 #include "q4_mixers.hpp"
 #include "q4_radix_arena.hpp"
@@ -93,6 +97,27 @@ public:
         size_t per_gdn = al(gdn_st_b) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_, max_ver_n_));
         ke_ = opt.kv_elastic;
         device_ = opt.device;
+#if !defined(STRATA_USE_HIP)
+        // Read once, before graph capture. Only an explicit value enables an experiment.
+        auto mode = [](const char* key) {
+            const char* v = std::getenv(key);
+            return v && v[0] && !v[1] && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0;
+        };
+        p40_logged_ = 0;
+        p40_direct_ = mode("STRATA_Q4_PASCAL_GDN_DIRECT") == 1;
+        p40_delta_ = mode("STRATA_Q4_PASCAL_GDN_DELTA") == 1;
+        p40_in_ = mode("STRATA_Q4_PASCAL_GDN_IN");
+        if (p40_direct_ || p40_delta_ || p40_in_) {
+            int major = 0, minor = 0;
+            MX_CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_), err);
+            MX_CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_), err);
+            if (major != 6 || minor != 1 || D_ != 2048 || gs_.hk != 16 || gs_.hv != 32 ||
+                gs_.S != 128 || gs_.conv_k != 4 || use_gdn_bf16_) {
+                p40_direct_ = p40_delta_ = false;
+                p40_in_ = 0;
+            }
+        }
+#endif
         elastic_ix_ = (ke_ != nullptr) && (bw::elastic_on(opt.device) || q4_elastic_ix_enabled());
         const int kv_init_eff = std::min(opt.kv_init_cells, max_ctx_);
         const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_)
@@ -250,6 +275,7 @@ public:
                     if (!attn_verify_assign(as_, take(attn_verify_bytes(as_, max_ver_n_)), a.vb, max_ver_n_)) { err = "attn verify"; return false; }
                 }
             }
+        for (auto& g : gdn_) if (g.vb.z) g.vb.pascal_delta = p40_delta_;
         for (int k = 1; k < S_; ++k) {   // the batch slots 1..S-1: the same layers again, no verify buffers (T_ == 1 here: no Loop)
             int n_seen = 0;
             for (int il = 0; il < nl; ++il) {
@@ -813,13 +839,34 @@ public:
         if (!gdn_state_present(g.st)) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
+        float* qkv_dst = pj_qkv_;
+        float* z_dst = pj_z_;
 #if !defined(STRATA_USE_HIP)
-        if (n >= bw::win_tc_min_n(device_) && (n <= 16 || bw::exact_mode(device_)) && bw::win_tc_on(device_)) {
+        const bool small = n >= 2 && n <= 4 && n <= g.vb.cap;
+        const bool direct = small && p40_direct_ && g.vb.qkv && g.vb.z;
+        if (direct) {
+            qkv_dst = g.vb.qkv;
+            if (!g.vb.pascal_delta) z_dst = g.vb.z;
+        }
+        auto s6 = [](const DevMat& w, int rows) {
+            return w.p && !w.qp && w.code == 6 && w.cols == 2048 && w.rows == rows &&
+                   !(reinterpret_cast<uintptr_t>(w.p) & 1);
+        };
+        const int in = small && p40_in_ && !g_halo_s6_q8 && s6(W.qkv, 8192) && s6(W.z, 4096)
+                       && !(reinterpret_cast<uintptr_t>(xr) & 15) ? p40_in_ : 0;
+        if (small && (p40_direct_ || p40_delta_ || p40_in_) && !(p40_logged_ & (1u << n))) {
+            p40_logged_ |= 1u << n;
+            std::fprintf(stderr, "p40-gdn dispatch n=%d direct=%d delta=%d in=%d qkv=%d z=%d\n",
+                         n, int(direct), int(g.vb.pascal_delta), in, W.qkv.code, W.z.code);
+        }
+        if (in == 1) p40_gdn::project<1>(W.qkv.p, W.z.p, xr, qkv_dst, z_dst, n, s);
+        else if (in == 2) p40_gdn::project<2>(W.qkv.p, W.z.p, xr, qkv_dst, z_dst, n, s);
+        else if (n >= bw::win_tc_min_n(device_) && (n <= 16 || bw::exact_mode(device_)) && bw::win_tc_on(device_)) {
             for (int off = 0; off < n; off += 16) {
                 const int nb = std::min(16, n - off);
                 const float* xr_sub = xr + static_cast<size_t>(off) * D_;
-                float* qkv_sub = pj_qkv_ + static_cast<size_t>(off) * c.conv_dim();
-                float* z_sub = pj_z_ + static_cast<size_t>(off) * c.val_dim();
+                float* qkv_sub = qkv_dst + static_cast<size_t>(off) * c.conv_dim();
+                float* z_sub = z_dst + static_cast<size_t>(off) * c.val_dim();
                 if (gpu::bw_verify_dense_prequant(xr_sub, nb, D_, device_, s)) {
                     if (!gpu::bw_verify_dense_use_x(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, nb, qkv_sub, c.conv_dim(), device_, s))
                         gemv_dense(W.qkv, xr_sub, nb, qkv_sub, c.conv_dim(), s);
@@ -833,8 +880,8 @@ public:
         } else
 #endif
         {
-            gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
-            gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+            gemv_dense(W.qkv, xr, n, qkv_dst, c.conv_dim(), s);
+            gemv_dense(W.z, xr, n, z_dst, c.val_dim(), s);
         }
         if (W.a_bf16 && W.b_bf16) {
             gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
@@ -850,7 +897,7 @@ public:
             L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s);
             L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s);
         }
-        if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
+        if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, qkv_dst, z_dst, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
         L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, n, y, D_, s);
         return true;
@@ -1189,6 +1236,9 @@ private:
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
     int max_ver_n_ = kGdnVerifyMax;
     int device_ = 0;
+    bool p40_direct_ = false, p40_delta_ = false;
+    int p40_in_ = 0;
+    unsigned p40_logged_ = 0;
     bool elastic_ix_ = false;
     int64_t decode_active_blocks_ = -1;
     void* gdn_l2_base_ = nullptr;

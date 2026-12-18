@@ -72,9 +72,10 @@ struct GdnVerifyBuf {
     float* h = nullptr;                      // [cap][conv_dim]
     float* gate = nullptr;                   // [cap][hv]
     float* beta = nullptr;                   // [cap][hv]
-    float* z = nullptr;                      // [kGdnVerifyMax][val_dim] (only used when !bw_gdn_split_active)
+    float* z = nullptr;                      // [kGdnVerifyMax][val_dim], reused for delta + decay in Pascal windows
     int n = 0;                               // tokens of the pending window
     int cap = kGdnVerifyMax;                 // allocated max window size (16 or 64)
+    bool pascal_delta = false;               // fixed at mixer init, both verify and commit use the same policy
 };
 size_t gdn_verify_bytes(const GdnShape& s, int max_n = kGdnVerifyMax);
 bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& out, int max_n = kGdnVerifyMax);
