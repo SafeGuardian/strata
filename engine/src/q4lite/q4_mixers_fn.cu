@@ -101,14 +101,14 @@ public:
         device_ = opt.device;
 #if !defined(STRATA_USE_HIP)
         // Read once, before graph capture. Only an explicit value enables an experiment.
-        auto mode = [](const char* key) {
+        auto mode = [](const char* key, char last = '2') {
             const char* v = std::getenv(key);
-            return v && v[0] && !v[1] && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0;
+            return v && v[0] && !v[1] && (v[0] >= '1' && v[0] <= last) ? v[0] - '0' : 0;
         };
         p40_logged_ = 0;
         p40_direct_ = mode("STRATA_Q4_PASCAL_GDN_DIRECT") == 1;
         p40_delta_ = mode("STRATA_Q4_PASCAL_GDN_DELTA") == 1;
-        p40_in_ = mode("STRATA_Q4_PASCAL_GDN_IN");
+        p40_in_ = mode("STRATA_Q4_PASCAL_GDN_IN", '4');
         p40_out_ = mode("STRATA_Q4_PASCAL_GDN_OUT");
         // Preserve the explicitly selected lossy DP4A path for all dense matrices.
         if (p40_out_ && core::q4_arch_int("STRATA_Q4_D_DP4A", 0, 1, true) >= 2) p40_out_ = 0;
@@ -882,6 +882,8 @@ public:
         }
         if (in == 1) p40_gdn::project<1>(W.qkv.p, W.z.p, xr, qkv_dst, z_dst, n, s);
         else if (in == 2) p40_gdn::project<2>(W.qkv.p, W.z.p, xr, qkv_dst, z_dst, n, s);
+        else if (in == 3) p40_gdn::project<1, 1>(W.qkv.p, W.z.p, xr, qkv_dst, z_dst, n, s);
+        else if (in == 4) p40_gdn::project<1, 2>(W.qkv.p, W.z.p, xr, qkv_dst, z_dst, n, s);
         else if (n >= bw::win_tc_min_n(device_) && (n <= 16 || bw::exact_mode(device_)) && bw::win_tc_on(device_)) {
             for (int off = 0; off < n; off += 16) {
                 const int nb = std::min(16, n - off);

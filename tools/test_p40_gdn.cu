@@ -75,9 +75,11 @@ int main() {
     for (int n : {2, 3, 4}) {
         reference_s6<<<C/4,128,0,s>>>(qmat, x, q, C, n);
         reference_s6<<<V/4,128,0,s>>>(zmat, x, z, V, n);
-        for (int mode : {1, 2}) {
+        for (int mode : {1, 2, 3, 4}) {
             if (mode == 1) p40_gdn::project<1>(qmat, zmat, x, vb[1].qkv, other_z, n, s);
-            else p40_gdn::project<2>(qmat, zmat, x, vb[1].qkv, other_z, n, s);
+            else if (mode == 2) p40_gdn::project<2>(qmat, zmat, x, vb[1].qkv, other_z, n, s);
+            else if (mode == 3) p40_gdn::project<1, 1>(qmat, zmat, x, vb[1].qkv, other_z, n, s);
+            else p40_gdn::project<1, 2>(qmat, zmat, x, vb[1].qkv, other_z, n, s);
             CHECK(cudaStreamSynchronize(s));
             same("QKV", q, vb[1].qkv, n*C, n, mode);
             same("Z", z, other_z, n*V, n, mode);

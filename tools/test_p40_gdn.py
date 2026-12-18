@@ -66,6 +66,18 @@ class BenchTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse(log, f"out{3-mode}", 8)
 
+    def test_byte_dispatch(self):
+        for k in (1, 2, 3):
+            for mode in (3, 4):
+                marker = f"p40-gdn dispatch n={k+1} direct=0 delta=0 in={mode} out=0 qkv=6 z=6\n"
+                log = marker + LOG.replace("K=1", f"K={k}")
+                case = f"in{mode}"
+                self.assertEqual(parse(log, case, 8)["k"], k)
+                for bad in (log.replace(marker, ""), log.replace(f"in={mode}", "in=1"),
+                            log.replace(f"n={k+1} ", "n=1 ")):
+                    with self.assertRaises(ValueError):
+                        parse(bad, case, 8)
+
     def test_hc_dispatch(self):
         for k in (1, 2, 3):
             for mode in (1, 2, 3):

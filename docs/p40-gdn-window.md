@@ -8,7 +8,7 @@ All switches default to off. Set before starting the process. The mixer checks C
 |---|---|---|
 | STRATA_Q4_PASCAL_GDN_DIRECT | 1 | Project directly into the layer's retained QKV and Z buffers. With DELTA, only QKV goes directly to its retained buffer. |
 | STRATA_Q4_PASCAL_GDN_DELTA | 1 | Save per-column delta and per-head decay during split verify, then update the state for exactly the device-selected prefix. |
-| STRATA_Q4_PASCAL_GDN_IN | 1 or 2 | Launch QKV and Z together, with one or two rows per warp and compile-time N. Requires both matrices in native S6_K and aligned FP32 activations. Falls back for packed and Halo Q8 paths. |
+| STRATA_Q4_PASCAL_GDN_IN | 1 to 4 | Launch QKV and Z together. Modes 1 and 2 use one and two rows per warp. Modes 3 and 4 use byte permutation with one row per warp. Requires both matrices in native S6_K and aligned FP32 activations. Falls back for packed and Halo Q8 paths. |
 | STRATA_Q4_PASCAL_GDN_OUT | 1 or 2 | Change the layout written by FWHT and project one or two output rows per block. Requires packed S8_K with 2048 rows and 4096 columns. Disabled when STRATA_Q4_D_DP4A selects all dense matrices. |
 
 DELTA uses the old Z copy space. Normalization still reads the original Z. Verify leaves history and state untouched. Commit reads the accepted count directly on GPU, using a straight-line recurrence for the full window and a shorter path for partial acceptance. Zero keeps both history and state unchanged. Greedy MTP always keeps at least the seed token. The update still reads and writes the full state. The saved work is the second key-state dot product, reduction and exponential. No extra persistent device allocation or host synchronization.
@@ -31,6 +31,31 @@ python3 tools/test_p40_gdn.py
 ```
 
 The CUDA check compares both projections against Ling row_dot and checks verify output, pre-commit immutability, history and state byte-for-byte against the stock path. It exercises every keep from 0 to N via graph replay and eager commit. The Python tests use synthetic benchmark logs only.
+
+## Screen the S6 input projections
+
+Modes 3 and 4 keep the file format, the scale calculation and the sequence of FP32 dot products from IN=1. Each lane constructs two words with even and odd codes doubled in separate bytes. A byte permutation inserts each doubled code into the low byte of FP32 2^22. The spacing there is 0.5. Subtracting 4194335.5 yields the exact centered value q − 31.5. No weight conversion pass or extra VRAM is required.
+
+Mode 3 retains the loop over eight superblocks. Mode 4 unrolls it by two to expose independent loads. These are separate from compiler settings in MoE. The CUDA check above includes both modes for N=2,3,4 against the original Ling row_dot.
+
+For N=2, this CUDA 12.8 sm_61 build produced the following static loop counts from cuobjdump. Counts include the loop branch, exclude control words and are normalized per superblock. IN=1 is the earlier experimental kernel. The baseline for a speed claim is the stock engine with IN disabled.
+
+| IN | Instructions per superblock | I2F per superblock | Registers per thread | Spill bytes |
+|---|---:|---:|---:|---:|
+| 1 | 100 | 9 | 40 | 0 |
+| 3 | 90 | 1 | 40 | 0 |
+| 4 | 82 | 1 | 56 | 0 |
+
+Start with the unprofiled matrix below on the same engine build throughout. If using a modified MoE unroll setting, keep that setting fixed across the matrix. Include IN=1 with `--case in1` to isolate the unpack change.
+
+```bash
+unset STRATA_Q4_MGROUP STRATA_Q4_WINOVL STRATA_Q4_PASCAL_GDN_SPLIT
+python3 tools/bench_p40_gdn.py --case in3 --case in4 --repeat 3 --out-dir s6-k1 -- \
+    "$ENGINE" --model "$MODEL" --ple-gguf "$PLE" --mtp "$MTP" \
+    --prompts "$PROMPT" --spec 1 --gen 512
+```
+
+For diagnosis, use the profile command at the end of this file with IN unset, then IN=3 and IN=4. Compare qkv_z medians within that profiled set. A smaller loop can still lose on memory latency, register pressure or instruction scheduling. Use unprofiled throughput to pick a winner.
 
 ## Screen the output kernel without a model
 
@@ -63,7 +88,7 @@ python3 tools/bench_p40_gdn.py --out-dir gdn-k1 --repeat 1 -- \
     --prompts "$PROMPT" --spec 1 --gen 512
 ```
 
-This screens base, direct, delta, in1, in2, both (direct + delta), combo1 and combo2 (both + IN), out1 and out2. Repeat with fresh directories and depths 2 and 3. To confirm finalists, use e.g. `--case delta --case combo1 --repeat 3` before `--` and 2048 generated tokens. Base is included automatically. Other environment options are inherited. The runner removes the legacy Pascal split flag, profile toggles and WINOVL diagnostics.
+This screens base, direct, delta, in1, in2, both (direct + delta), combo1 and combo2 (both + IN), out1, out2, in3 and in4. Repeat with fresh directories and depths 2 and 3. To confirm finalists, use e.g. `--case delta --case combo1 --repeat 3` before `--` and 2048 generated tokens. Base is included automatically. Other environment options are inherited. The runner removes the legacy Pascal split flag, profile toggles and WINOVL diagnostics.
 
 Each log must show identical plain and speculative IDs, full generation length, the requested depth, and the same output ID digest as base. The first GDN window dispatch message for each N records the selected path, not a count of graph replays. A missing requested dispatch fails the run. The runner alternates order and writes summary.json. It suggests a candidate only after at least three repeats with every paired comparison positive and median gain at least 1%. This is a screening heuristic. Confirm on another prompt. No settings are applied automatically.
 
