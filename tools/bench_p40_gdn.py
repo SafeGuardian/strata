@@ -10,11 +10,12 @@ import statistics
 import subprocess
 import sys
 
-FLAGS = tuple("STRATA_Q4_PASCAL_GDN_" + name for name in ("DIRECT", "DELTA", "IN"))
+FLAGS = tuple("STRATA_Q4_PASCAL_GDN_" + name for name in ("DIRECT", "DELTA", "IN", "OUT"))
 CASES = {
-    "base": (0, 0, 0), "direct": (1, 0, 0), "delta": (0, 1, 0),
-    "in1": (0, 0, 1), "in2": (0, 0, 2), "both": (1, 1, 0),
-    "combo1": (1, 1, 1), "combo2": (1, 1, 2),
+    "base": (0, 0, 0, 0), "direct": (1, 0, 0, 0), "delta": (0, 1, 0, 0),
+    "in1": (0, 0, 1, 0), "in2": (0, 0, 2, 0), "both": (1, 1, 0, 0),
+    "combo1": (1, 1, 1, 0), "combo2": (1, 1, 2, 0),
+    "out1": (0, 0, 0, 1), "out2": (0, 0, 0, 2),
 }
 PLAIN = re.compile(r"prompt \d+ \((\d+) tokens\): prefill ([\d.]+) s; plain decode (\d+) tokens [\d.]+ s \(([\d.]+) tok/s\)")
 SPEC = re.compile(r"spec K=(\d+): (\d+) tokens, (\d+) rounds \(([\d.]+) tok/round\), decode [\d.]+ s \(([\d.]+) tok/s;[^\n]+ -> IDENTICAL[ \t]*$", re.M)
@@ -34,8 +35,8 @@ def parse(log, case, count):
         raise ValueError("incomplete token sequence")
     if min(int(rounds), int(acc[3]), float(rate), float(plain_rate)) <= 0:
         raise ValueError("no valid MTP rounds or throughput")
-    direct, delta, projection = CASES[case]
-    expected = f"p40-gdn dispatch n={int(k)+1} direct={direct} delta={delta} in={projection} "
+    direct, delta, projection, output = CASES[case]
+    expected = f"p40-gdn dispatch n={int(k)+1} direct={direct} delta={delta} in={projection} out={output} "
     if case != "base" and expected not in log:
         raise ValueError(f"missing active path: {expected}")
     if case == "base" and "p40-gdn dispatch" in log:
@@ -86,6 +87,8 @@ def main():
             settings = dict(zip(FLAGS, map(str, CASES[case])))
             env = {**os.environ, **settings}
             env.pop("STRATA_Q4_PASCAL_GDN_SPLIT", None)  # legacy toggle checks presence, including "0"
+            for key in ("STRATA_Q4_PASCAL_GDN_PROF", "STRATA_Q4_PROFILE", "STRATA_Q4_WINOVL"):
+                env.pop(key, None)
             path = args.out_dir / f"{i:02}-{case}.log"
             with path.open("wb") as stream:
                 proc = subprocess.run(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT)

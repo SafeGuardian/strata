@@ -11,6 +11,8 @@
 #include "q4_gdn.hpp"
 #if !defined(STRATA_USE_HIP)
 #include "q4_gdn_pascal_in.cuh"
+#include "q4_gdn_pascal_out.cuh"
+#include "strata/core/q4_arch_switch.hpp"
 #include <cstdlib>
 #endif
 #include "q4_halo.hpp"
@@ -107,16 +109,19 @@ public:
         p40_direct_ = mode("STRATA_Q4_PASCAL_GDN_DIRECT") == 1;
         p40_delta_ = mode("STRATA_Q4_PASCAL_GDN_DELTA") == 1;
         p40_in_ = mode("STRATA_Q4_PASCAL_GDN_IN");
+        p40_out_ = mode("STRATA_Q4_PASCAL_GDN_OUT");
+        // Preserve the explicitly selected lossy DP4A path for all dense matrices.
+        if (p40_out_ && core::q4_arch_int("STRATA_Q4_D_DP4A", 0, 1, true) >= 2) p40_out_ = 0;
         // Window-only timing. --profile disables verify graph capture in Q4Engine.
         const bool time_windows = opt.profile && mode("STRATA_Q4_PASCAL_GDN_PROF") == 1 && S_ == 1 && T_ == 1;
-        if (p40_direct_ || p40_delta_ || p40_in_ || time_windows) {
+        if (p40_direct_ || p40_delta_ || p40_in_ || p40_out_ || time_windows) {
             int major = 0, minor = 0;
             MX_CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_), err);
             MX_CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_), err);
             if (major != 6 || minor != 1 || D_ != 2048 || gs_.hk != 16 || gs_.hv != 32 ||
                 gs_.S != 128 || gs_.conv_k != 4 || use_gdn_bf16_) {
                 p40_direct_ = p40_delta_ = false;
-                p40_in_ = 0;
+                p40_in_ = p40_out_ = 0;
             } else if (time_windows) {
                 gdn_times_.resize(nl);
                 for (int il = 0; il < nl; ++il) if (!c.is_full[il]) {
@@ -865,10 +870,15 @@ public:
         };
         const int in = small && p40_in_ && !g_halo_s6_q8 && s6(W.qkv, 8192) && s6(W.z, 4096)
                        && !(reinterpret_cast<uintptr_t>(xr) & 15) ? p40_in_ : 0;
-        if (small && (p40_direct_ || p40_delta_ || p40_in_) && !(p40_logged_ & (1u << n))) {
+        const int out_mode = small && p40_out_ && W.out.code == 8 && W.out.qp && W.out.ep &&
+                             W.out.rows == 2048 && W.out.cols == 4096 &&
+                             !(reinterpret_cast<uintptr_t>(W.out.qp) & 7) &&
+                             !(reinterpret_cast<uintptr_t>(pj_y_) & 15) &&
+                             !(reinterpret_cast<uintptr_t>(pj_r_) & 15) ? p40_out_ : 0;
+        if (small && (p40_direct_ || p40_delta_ || p40_in_ || p40_out_) && !(p40_logged_ & (1u << n))) {
             p40_logged_ |= 1u << n;
-            std::fprintf(stderr, "p40-gdn dispatch n=%d direct=%d delta=%d in=%d qkv=%d z=%d\n",
-                         n, int(direct), int(g.vb.pascal_delta), in, W.qkv.code, W.z.code);
+            std::fprintf(stderr, "p40-gdn dispatch n=%d direct=%d delta=%d in=%d out=%d qkv=%d z=%d\n",
+                         n, int(direct), int(g.vb.pascal_delta), in, out_mode, W.qkv.code, W.z.code);
         }
         if (in == 1) p40_gdn::project<1>(W.qkv.p, W.z.p, xr, qkv_dst, z_dst, n, s);
         else if (in == 2) p40_gdn::project<2>(W.qkv.p, W.z.p, xr, qkv_dst, z_dst, n, s);
@@ -912,9 +922,19 @@ public:
         if (times) MX_CK(cudaEventRecord(times->events[2], s), err);
         if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, qkv_dst, z_dst, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
         if (times) MX_CK(cudaEventRecord(times->events[3], s), err);
-        L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
-        if (times) MX_CK(cudaEventRecord(times->events[4], s), err);
-        gemv_dense(W.out, pj_r_, n, y, D_, s);
+#if !defined(STRATA_USE_HIP)
+        if (out_mode) {
+            p40_gdn::transform_out(pj_y_, pj_r_, n, s);
+            if (times) MX_CK(cudaEventRecord(times->events[4], s), err);
+            if (out_mode == 1) p40_gdn::project_out<1>(W.out.qp, W.out.ep, pj_r_, y, n, s);
+            else p40_gdn::project_out<2>(W.out.qp, W.out.ep, pj_r_, y, n, s);
+        } else
+#endif
+        {
+            L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
+            if (times) MX_CK(cudaEventRecord(times->events[4], s), err);
+            gemv_dense(W.out, pj_r_, n, y, D_, s);
+        }
         if (times) MX_CK(cudaEventRecord(times->events[5], s), err);
         if (times) times->width = n;
         return true;
@@ -1298,7 +1318,7 @@ private:
     int max_ver_n_ = kGdnVerifyMax;
     int device_ = 0;
     bool p40_direct_ = false, p40_delta_ = false;
-    int p40_in_ = 0;
+    int p40_in_ = 0, p40_out_ = 0;
     unsigned p40_logged_ = 0;
     bool elastic_ix_ = false;
     int64_t decode_active_blocks_ = -1;

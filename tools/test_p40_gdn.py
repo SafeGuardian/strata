@@ -42,18 +42,29 @@ class BenchTests(unittest.TestCase):
                 parse(log, "base", 8)
 
     def test_inactive(self):
-        for case in ("direct", "delta", "in1", "in2", "both", "combo1", "combo2"):
+        for case in ("direct", "delta", "in1", "in2", "both", "combo1", "combo2", "out1", "out2"):
             with self.assertRaises(ValueError):
                 parse(LOG, case, 8)
         with self.assertRaises(ValueError):
-            parse("p40-gdn dispatch n=3 direct=1 delta=0 in=0 qkv=6 z=6\n" + LOG, "direct", 8)
+            parse("p40-gdn dispatch n=3 direct=1 delta=0 in=0 out=0 qkv=6 z=6\n" + LOG, "direct", 8)
 
     def test_combo(self):
         for k in (1, 2, 3):
-            log = f"p40-gdn dispatch n={k+1} direct=1 delta=1 in=2 qkv=6 z=6\n" + LOG.replace("K=1", f"K={k}")
+            log = f"p40-gdn dispatch n={k+1} direct=1 delta=1 in=2 out=0 qkv=6 z=6\n" + LOG.replace("K=1", f"K={k}")
             self.assertEqual(parse(log, "combo2", 8)["k"], k)
             with self.assertRaises(ValueError):
                 parse(log, "base", 8)
+
+    def test_out_dispatch(self):
+        for k in (1, 2, 3):
+            for mode in (1, 2):
+                log = f"p40-gdn dispatch n={k+1} direct=0 delta=0 in=0 out={mode} qkv=6 z=6\n" + LOG.replace("K=1", f"K={k}")
+                case = f"out{mode}"
+                self.assertEqual(parse(log, case, 8)["k"], k)
+                with self.assertRaises(ValueError):
+                    parse(log.replace(f"out={mode}", "out=0"), case, 8)
+                with self.assertRaises(ValueError):
+                    parse(log, f"out{3-mode}", 8)
 
     def test_recommendation(self):
         def choose(*values):
@@ -74,7 +85,7 @@ class BenchTests(unittest.TestCase):
             self.assertNotIn("--no-mtp-screen", cmd)
             content = LOG
             if flags[0] == "1":
-                content = "p40-gdn dispatch n=2 direct=1 delta=0 in=0 qkv=6 z=6\n" + content
+                content = "p40-gdn dispatch n=2 direct=1 delta=0 in=0 out=0 qkv=6 z=6\n" + content
                 if corrupt:
                     content = content.replace("5 6 7", "5 6 9")
             stdout.write(content.encode())
@@ -90,7 +101,7 @@ class BenchTests(unittest.TestCase):
                 code = main()
             self.assertEqual(code, int(corrupt))
             self.assertEqual((path / "summary.json").exists(), not corrupt)
-            self.assertEqual(seen[:2], [("0", "0", "0"), ("1", "0", "0")])
+            self.assertEqual(seen[:2], [("0", "0", "0", "0"), ("1", "0", "0", "0")])
             if not corrupt:
                 self.assertEqual(seen[2:], seen[:2][::-1])
 
