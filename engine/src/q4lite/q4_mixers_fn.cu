@@ -107,7 +107,9 @@ public:
         p40_direct_ = mode("STRATA_Q4_PASCAL_GDN_DIRECT") == 1;
         p40_delta_ = mode("STRATA_Q4_PASCAL_GDN_DELTA") == 1;
         p40_in_ = mode("STRATA_Q4_PASCAL_GDN_IN");
-        if (p40_direct_ || p40_delta_ || p40_in_) {
+        // Window-only timing. --profile disables verify graph capture in Q4Engine.
+        const bool time_windows = opt.profile && mode("STRATA_Q4_PASCAL_GDN_PROF") == 1 && S_ == 1 && T_ == 1;
+        if (p40_direct_ || p40_delta_ || p40_in_ || time_windows) {
             int major = 0, minor = 0;
             MX_CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_), err);
             MX_CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_), err);
@@ -115,6 +117,11 @@ public:
                 gs_.S != 128 || gs_.conv_k != 4 || use_gdn_bf16_) {
                 p40_direct_ = p40_delta_ = false;
                 p40_in_ = 0;
+            } else if (time_windows) {
+                gdn_times_.resize(nl);
+                for (int il = 0; il < nl; ++il) if (!c.is_full[il]) {
+                    for (auto& ev : gdn_times_[il].events) MX_CK(cudaEventCreate(&ev), err);
+                }
             }
         }
 #endif
@@ -416,6 +423,8 @@ public:
     bool win_ok_ = true;   // the window kernels (n = 2..4) passed their warm-up
     bool win_wide_ok_ = true;   // the window kernels above 4 tokens passed theirs (warmed only with STRATA_NV_Q4 on)
     void destroy() override {
+        for (auto& times : gdn_times_) for (auto ev : times.events) if (ev) cudaEventDestroy(ev);
+        gdn_times_.clear();
         if (d_gdn_S_tab_) { cudaFree(d_gdn_S_tab_); d_gdn_S_tab_ = nullptr; }
         if (d_gdn_hist_tab_) { cudaFree(d_gdn_hist_tab_); d_gdn_hist_tab_ = nullptr; }
         if (d_attn_st_tab_) { cudaFree(d_attn_st_tab_); d_attn_st_tab_ = nullptr; }
@@ -839,6 +848,8 @@ public:
         if (!gdn_state_present(g.st)) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
+        auto* times = !gdn_times_.empty() && n >= 2 && n <= 4 ? &gdn_times_[il] : nullptr;
+        if (times) MX_CK(cudaEventRecord(times->events[0], s), err);
         float* qkv_dst = pj_qkv_;
         float* z_dst = pj_z_;
 #if !defined(STRATA_USE_HIP)
@@ -883,6 +894,7 @@ public:
             gemv_dense(W.qkv, xr, n, qkv_dst, c.conv_dim(), s);
             gemv_dense(W.z, xr, n, z_dst, c.val_dim(), s);
         }
+        if (times) MX_CK(cudaEventRecord(times->events[1], s), err);
         if (W.a_bf16 && W.b_bf16) {
             gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
         } else if (n <= 16) {
@@ -897,9 +909,14 @@ public:
             L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s);
             L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s);
         }
+        if (times) MX_CK(cudaEventRecord(times->events[2], s), err);
         if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, qkv_dst, z_dst, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
+        if (times) MX_CK(cudaEventRecord(times->events[3], s), err);
         L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
+        if (times) MX_CK(cudaEventRecord(times->events[4], s), err);
         gemv_dense(W.out, pj_r_, n, y, D_, s);
+        if (times) MX_CK(cudaEventRecord(times->events[5], s), err);
+        if (times) times->width = n;
         return true;
     }
 
@@ -950,10 +967,22 @@ public:
     }
 
     bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {   // slot 0 (and its Loop passes) only: the other slots have no verify buffers
-        for (int il = 0; il < nl_ * T_; ++il) {
-            if (gdn_state_present(gdn_[il].st)) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
-            else if (attn_state_present(attn_[il].st)) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
+        bool profile = !gdn_times_.empty() && n >= 2 && n <= 4;
+#if !defined(STRATA_USE_HIP)
+        if (profile) {
+            cudaStreamCaptureStatus status;
+            MX_CK(cudaStreamIsCapturing(s, &status), err);
+            profile = status == cudaStreamCaptureStatusNone;
         }
+#endif
+        for (int il = 0; il < nl_ * T_; ++il) {
+            if (gdn_state_present(gdn_[il].st)) {
+                if (profile) MX_CK(cudaEventRecord(gdn_times_[il].events[6], s), err);
+                if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false;
+                if (profile) MX_CK(cudaEventRecord(gdn_times_[il].events[7], s), err);
+            } else if (attn_state_present(attn_[il].st)) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
+        }
+        if (profile) return report_gdn_times(n, s, err);
         return true;
     }
 
@@ -1118,6 +1147,38 @@ public:
     }   // the current slot's pools
 
 private:
+    // Six consecutive timestamps bracket five verify stages. A separate pair
+    // brackets each GDN commit, excluding attention commits and the draft.
+    struct GdnTimes {
+        cudaEvent_t events[8] = {};
+        int width = 0;
+    };
+    std::vector<GdnTimes> gdn_times_;
+    bool report_gdn_times(int n, cudaStream_t s, std::string& err) {
+        MX_CK(cudaStreamSynchronize(s), err);
+        double ms[6] = {};
+        int layers = 0;
+        bool complete = true;
+        for (auto& times : gdn_times_) {
+            if (!times.events[0]) continue;
+            complete &= times.width == n;
+            times.width = 0;
+            if (!complete) continue;
+            ++layers;
+            for (int i = 0; i < 6; ++i) {
+                const int start = i == 5 ? 6 : i;
+                float dt = 0;
+                MX_CK(cudaEventElapsedTime(&dt, times.events[start], times.events[start+1]), err);
+                ms[i] += dt;
+            }
+        }
+        if (complete && layers) {
+            std::fprintf(stderr, "p40-gdn profile n=%d layers=%d ms qkv_z=%.5f ab=%.5f core=%.5f fwht=%.5f out=%.5f commit=%.5f\n",
+                         n, layers, ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]);
+        }
+        return true;
+    }
+
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
     struct A { AttnWeights w; AttnState st; AttnVerifyBuf vb; bool pending = false; };
 

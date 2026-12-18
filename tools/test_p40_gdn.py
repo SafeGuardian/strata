@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from profile_p40_gdn import summarize
 from bench_p40_gdn import FLAGS, main, parse, recommendation
 
 LOG = """prompt 0 (3 tokens): prefill 0.01 s; plain decode 8 tokens 1.00 s (7.00 tok/s)
@@ -19,6 +20,17 @@ ids: 0 1 2 3 4 5 6 7
 
 
 class BenchTests(unittest.TestCase):
+    def test_profile(self):
+        row = "p40-gdn profile n=2 layers=30 ms qkv_z=1.00 ab=0.25 core=1.00 fwht=0.25 out=0.50 commit=0.25\n"
+        log = row.replace("out=0.50", "out=8.50") + row*3 + LOG
+        stats = summarize(log, 1)
+        self.assertEqual(stats["verify_gdn"], 3.0)
+        self.assertEqual(stats["verify_gdn+commit"], 3.25)
+        for bad in (LOG, row*3 + LOG, log.replace("n=2", "n=3"), log.replace("IDENTICAL", "DIFFERENT"),
+                    log.replace("layers=30", "layers=29", 1), log+"error during capture"):
+            with self.assertRaises(ValueError):
+                summarize(bad, 1)
+
     def test_stats(self):
         data = parse(LOG, "base", 8)
         self.assertEqual((data["spec_tps"], data["rounds"], data["accept1"]), (14, 4, .75))

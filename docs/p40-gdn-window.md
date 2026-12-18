@@ -47,3 +47,16 @@ This screens base, direct, delta, in1, in2, both (direct + delta), combo1 and co
 Each log must show identical plain and speculative IDs, full generation length, the requested depth, and the same output ID digest as base. The first GDN window dispatch message for each N records the selected path, not a count of graph replays. A missing requested dispatch fails the run. The runner alternates order and writes summary.json. It suggests a candidate only after at least three repeats with every paired comparison positive and median gain at least 1%. This is a screening heuristic. Confirm on another prompt. No settings are applied automatically.
 
 Profile separately. The engine's GDN section includes projections and verify. Commit comes later. Check total round time, acceptance and token throughput together.
+
+## Isolate GDN from prefill and the draft
+
+The built-in spec profile combines prefill and verify. On the greedy SpecDecoder path the printed verify timer covers the round, including draft work. Use the extra event markers in a separate diagnostic process. They require both --profile and STRATA_Q4_PASCAL_GDN_PROF=1 on sm_61, a single slot and no Loop. Keep the engine's graph capability enabled so it selects the window path. With --profile the engine runs that path outside verify graph capture.
+
+    unset STRATA_Q4_WINOVL STRATA_Q4_MGROUP STRATA_Q4_PASCAL_GDN_SPLIT
+    STRATA_Q4_PASCAL_GDN_PROF=1 "$ENGINE" --model "$MODEL" --ple-gguf "$PLE" \
+        --mtp "$MTP" --prompts "$PROMPT" --spec 1 --gen 128 --profile >gdn-k1.log 2>&1
+    python3 tools/profile_p40_gdn.py gdn-k1.log
+
+Start with DIRECT, DELTA and IN unset. Then repeat with individual switches and fresh output files. Capture one prompt and one depth per file. The reader requires IDENTICAL and one complete, consistent GDN record per round. It skips the first two windows by default. Per-stage medians need not sum to the median total.
+
+Each record sums CUDA event intervals across only the GDN layers in one linear window. qkv_z and ab are the input projections. core includes gates, copies, convolution, recurrence and normalization. fwht and out cover the output transform and projection. commit covers GDN history and state updates only. Timing adds events and synchronization, so measure tokens/s in a separate unprofiled process.
