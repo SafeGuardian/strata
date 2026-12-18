@@ -1,5 +1,9 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
+#if !defined(STRATA_USE_HIP)
+#include "q4_pascal.hpp"
+#include "q4_pascal_head.cuh"
+#endif
 #include "q4_arch_switches.hpp"
 #include "q4_hc_bf16_prefill.cuh"
 #include "q4_batch_bw.hpp"
@@ -300,6 +304,10 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     gpu::Q8Blk *xr_q8 = nullptr, *act_q8 = nullptr;
     int pf_q8_rows = 0;   // STRATA_Q4_PF_Q8: rows the xr_q8/act_q8 buffers cover (0: the Blackwell window decode cap of 64)
     gpu::BwVheadScratch vhead_sc;
+#if !defined(STRATA_USE_HIP)
+    int pascal_head = 0;
+    unsigned pascal_head_seen = 0;
+#endif
     gpu::BwMoeLru lru;
     bool lru_tried = false;
     // Stage 7/8: 16GB partial-VRAM double-buffered async copy-stream H2D DMA stager (100% overlapped, bit-exact in EXACT & FAST)
@@ -476,6 +484,14 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #endif
     Impl& I = *p_;
     I.V = c.V;
+#if !defined(STRATA_USE_HIP)
+    I.pascal_head = pascal::option("STRATA_Q4_PASCAL_HEAD", opt.device, 2);
+    I.pascal_head_seen = 0;
+    if (I.pascal_head && strata::core::q4_arch_int("STRATA_Q4_D_DP4A", 0, 1, true) > 0) {
+        std::fprintf(stderr, "q4lite: Pascal head disabled by dense DP4A mode\n");
+        I.pascal_head = 0;
+    }
+#endif
     I.ple = ple;
     I.halo = halo_q4_mode(opt.device);   // 0 unless STRATA_HALO_Q4=1 on a real Strix Halo (gfx1151, 40 CUs, integrated)
     if (!cu_ok(cudaStreamCreateWithFlags(&I.s, cudaStreamNonBlocking), "stream", err)) return false;
@@ -1681,6 +1697,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             L::fwht128(xl, I.xlast, n_logits, D, st);
             if (use_vhead_bp) {
                 gpu::bw_vhead_argmax(m_->vhead_bp, I.vhead_sc, I.xlast, n_logits, I.d_argmax, st);
+#if !defined(STRATA_USE_HIP)
+            } else if (I.pascal_head && m_->head.code == 8 && m_->head.rows == c.V && m_->head.cols == D &&
+                       pascal::head(I.pascal_head, m_->head.qp, m_->head.ep, c.V, D, I.xlast, n_logits, I.lg, st)) {
+                // A dispatch marker, not a count of CUDA graph replays.
+                if (!(I.pascal_head_seen & (1u << n_logits))) {
+                    std::fprintf(stderr, "p40-head dispatch rb=%d n=%d rows=%d\n", I.pascal_head, n_logits, c.V);
+                    I.pascal_head_seen |= 1u << n_logits;
+                }
+#endif
             } else {
                 gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
             }
