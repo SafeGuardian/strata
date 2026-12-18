@@ -136,3 +136,16 @@ Use prod-out2 and prod-delta to isolate any repeatable regression in prod-o2d. C
 The optional --telemetry flag requires nvidia-smi on PATH. It writes one CSV per run at 500 ms intervals with device index, clocks, temperature, power, P-state and GPU utilization. Inspect the CSV for the selected GPU. It spans load, prefill and both decode phases. The program does not infer a throttle reason from these samples.
 
 summary.json retains every pair, including slow runs. The runner withholds a recommendation if the ratio of larger to smaller plain throughput exceeds 1.02 or initial prefill duration exceeds 1.03 in any pair. These are screening thresholds because the window flags should leave these phases alone. With stable controls the existing rule requires three or more positive pairs and at least 1% median paired gain. A short, repetitive sequence is useful for regression checks. Always check actual workloads separately.
+
+### Review an existing production pair
+
+Run the following on a finished directory from the paired runner. No GPU or new measurements are required. The report reads summary.json, the original .log files and any matching .csv files. Use the index printed in the CSV for the measured GPU.
+
+```bash
+python3 tools/report_p40_pairs.py paired-prod-hc1 --gpu 0
+python3 tools/report_p40_pairs.py paired-prod-o2d --gpu 0 --json
+```
+
+A denotes the deployed control. B denotes the candidate. A positive gain favors B in both orders. Compare the AB and BA medians to check for order effects. The report reconstructs order from the original runner schedule and validates output IDs, dispatch and rates against the logs. It retains all pairs. The screening recommendation follows the runner rules. Inspect any change in acceptance or round count before attributing a speedup to a kernel.
+
+GPU columns summarize samples with utilization at least 90% across the entire process. SM clocks show minimum and median MHz, memory clock shows median MHz, temperature shows maximum Celsius and power shows median watts. Missing fields are shown as dashes. The CSV has no phase boundaries. It cannot identify throttling or isolate speculative verify. A missing CSV leaves the throughput comparison available.
