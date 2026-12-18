@@ -473,7 +473,7 @@ inline bool qsa_tc_on(int dev = -1)    { return device_profile(dev).has_tc_sm80 
 inline bool lt_i8_on(int dev = -1)     { return sub_fast_on(dev, "STRATA_BW_Q4_LT_I8", false); }        // Opt-in global-scale cublasLt INT8 (lossless FP16 cublasLt passes KL!)
 inline bool mtp_bpe_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_BPE", true); }   // 49,472-row BPE-frequency + special-token Q4_G64 MTP draft head (~51 MiB, lossless)
 inline bool pf_ns1_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_PF_NS1", false); }       // Opt-in 1-slice INT8 TC activations on S4_K MoE (NS=2 keeps Golden KL PASS & PAR C64 64/64!)
-inline bool win_group_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_GROUP", false); } // Opt-in grouped MoE for N=2..16
+inline bool win_group_on(int dev = -1) { return env_flag_set("STRATA_BW_Q4_WIN_GROUP", false); } // Opt-in grouped MoE for N=2..16; explicit env opt-in is honored on ANY card incl. sm_61 (the strict BW guard table does not list Pascal, so enabled(dev) would never let it through there)
 
 // Stage 7/8 switches (fused HC prefill, adaptive MTP spec boost, partial-VRAM host-expert prefill staging)
 inline bool hc_prefill_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HC_PF", true); }     // Fused prefill HC4 (bit-exact norm+rot/act+rot in EXACT; zero-u/zero-hn FP16 TC in FAST on sm_80+)

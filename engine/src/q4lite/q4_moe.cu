@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <vector>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -1612,6 +1613,18 @@ void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
     (void)E;
+    static const int winovl = std::getenv("STRATA_Q4_WINOVL") ? std::atoi(std::getenv("STRATA_Q4_WINOVL")) : 0;
+    if (winovl && N >= 2 && idx) {
+        // STRATA_Q4_WINOVL=1 diagnostic: unique-expert overlap inside one verify window (syncs the stream, diagnostic only)
+        static thread_local std::vector<int> hbuf;
+        hbuf.resize(static_cast<size_t>(N) * top_k);
+        cudaMemcpyAsync(hbuf.data(), idx, hbuf.size() * sizeof(int), cudaMemcpyDeviceToHost, s);
+        cudaStreamSynchronize(s);
+        std::vector<int> u(hbuf);
+        std::sort(u.begin(), u.end());
+        const int uniq = static_cast<int>(std::unique(u.begin(), u.end()) - u.begin());
+        fprintf(stderr, "winovl L%d N%d uniq %d of %d\n", layer_base, N, uniq, N * top_k);
+    }
     const dim3 grid((2 * I + 4 * kRB - 1) / (4 * kRB), N * top_k);
     static const int burst = std::getenv("STRATA_Q4_BURST") ? std::atoi(std::getenv("STRATA_Q4_BURST")) : 0;
     if (burst && N == 1) {
