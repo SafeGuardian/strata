@@ -323,6 +323,68 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
             if (t < ntok) acc[r][t] = warp_sum(acc[r][t]);
 }
 
+
+// --------------------------------------------------------------------------- micro-grouped verify-window kernel (STRATA_Q4_MGROUP=1, Pascal sm_61 target)
+// Same math as k_gemv, bit-exact per (pair, row, token): the FIRST pair of an expert in the window (rank 0) computes the dot
+// for up to 4 sharing pairs in one pass over the weights (the unpack of every superblock is done once and reused for every
+// sharing token); pairs of ranks 1..3 exit, rank >= 4 falls back to computing itself.  Weight DRAM traffic drops by the
+// expert-sharing factor measured with STRATA_Q4_WINOVL (P40, Qwen4: ~40% of the window's expert reads are duplicates).
+template <bool DN, bool Q8, int L = 0>
+__global__ void __launch_bounds__(128) k_gemv_mg(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
+                                                 const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
+    __shared__ __align__(16) uint32_t s_tab[512];
+    const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int P = gridDim.y;
+    const int my_e = idx[p];
+    // rank of this pair among the pairs of its expert + the sharing list (uniform in every thread of the block)
+    int rank = 0, qp[4], nt = 0;
+    for (int q = 0; q < P; ++q) {
+        if (idx[q] != my_e) continue;
+        if (q < p) ++rank;
+        else if (nt < 4) qp[nt++] = q;
+    }
+    if (rank >= 1 && rank <= 3) return;   // the owner (rank 0) covers this pair in one of its 4 slots
+    const bool covered = (rank == 0);
+    if (!covered) { nt = 1; qp[0] = p; }   // rank >= 4 fallback: compute only itself, exactly like k_gemv
+    const int e = layer_base + my_e;
+    const ExpertDesc d = desc[e];
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[e] : sec4 + d.off;
+    if (!slab) return;   // another pass of the layer (tiering); uniform for the block
+    const int code = DN ? d.dn_code : d.gu_code;
+    const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
+    const int row0 = (blockIdx.x * 4 + warp) * kRB;
+    dispatch_code(code, [&](auto cc) {
+        constexpr int C = decltype(cc)::value;
+        fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
+        const int nsb = K >> 8;
+        const uint8_t* rp[kRB];
+#pragma unroll
+        for (int r = 0; r < kRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
+        float acc[kRB][4];
+        const void* ap[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < nt) {
+                const int q = qp[t];
+                const size_t a_off = DN ? static_cast<size_t>(q) : static_cast<size_t>(q / top_k);
+                ap[t] = Q8 ? static_cast<const void*>(static_cast<const Q8Blk*>(act) + a_off * (K >> 6)) : static_cast<const void*>(static_cast<const float*>(act) + a_off * K);
+            } else {
+                ap[t] = act;
+            }
+        }
+        row_dot<C, Q8, kRB, 4, L>(rp, nsb, ap, nt, lane, s_tab, acc);
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < kRB; ++r)
+                if (row0 + r < rows) {
+#pragma unroll
+                    for (int t = 0; t < 4; ++t)
+                        if (t < nt) out[static_cast<size_t>(qp[t]) * rows + row0 + r] = acc[r][t];
+                }
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------- per-pair gate/up and down
 // DN = false: gu[p][r] = W_gu(row r) . act[token], rows = 2I, K = D;  DN = true: ye[p][r] = W_dn(row r) . act[p], rows = D, K = I
 template <bool DN, bool Q8, int L = 0>
@@ -1615,23 +1677,42 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
     (void)E;
     static const int winovl = std::getenv("STRATA_Q4_WINOVL") ? std::atoi(std::getenv("STRATA_Q4_WINOVL")) : 0;
     if (winovl && N >= 2 && idx) {
-        // STRATA_Q4_WINOVL=1 diagnostic: unique-expert overlap inside one verify window (syncs the stream, diagnostic only)
+        // STRATA_Q4_WINOVL=1 diagnostic: expert-sharing histogram inside one verify window (syncs the stream, diagnostic only).
+        // For every distinct expert counts the DISTINCT TOKENS using it (p / top_k is the token: pairs are token-major);
+        // prints uses[1..4+] = how many experts are used by exactly that many tokens.
         static thread_local std::vector<int> hbuf;
         hbuf.resize(static_cast<size_t>(N) * top_k);
         cudaMemcpyAsync(hbuf.data(), idx, hbuf.size() * sizeof(int), cudaMemcpyDeviceToHost, s);
         cudaStreamSynchronize(s);
-        std::vector<int> u(hbuf);
-        std::sort(u.begin(), u.end());
-        const int uniq = static_cast<int>(std::unique(u.begin(), u.end()) - u.begin());
-        fprintf(stderr, "winovl L%d N%d uniq %d of %d\n", layer_base, N, uniq, N * top_k);
+        std::vector<int> ord(hbuf.size());
+        for (size_t i = 0; i < ord.size(); ++i) ord[i] = static_cast<int>(i);
+        std::sort(ord.begin(), ord.end(), [&](int a2, int b2) { return hbuf[a2] < hbuf[b2]; });
+        int uses[6] = {0, 0, 0, 0, 0, 0};
+        int uniq = 0;
+        for (size_t i = 0; i < ord.size();) {
+            size_t j = i;
+            int tmask = 0;
+            while (j < ord.size() && hbuf[ord[j]] == hbuf[ord[i]]) { tmask |= 1 << (ord[j] / top_k); ++j; }
+            int nt = 0;
+            for (int b = 0; b < 5; ++b) if (tmask & (1 << b)) ++nt;
+            uses[nt < 5 ? nt : 5]++;
+            ++uniq;
+            i = j;
+        }
+        fprintf(stderr, "winovl L%d N%d uniq %d of %d use1 %d use2 %d use3 %d use4 %d use5p %d\n",
+                layer_base, N, uniq, N * top_k, uses[1], uses[2], uses[3], uses[4], uses[5]);
     }
     const dim3 grid((2 * I + 4 * kRB - 1) / (4 * kRB), N * top_k);
     static const int burst = std::getenv("STRATA_Q4_BURST") ? std::atoi(std::getenv("STRATA_Q4_BURST")) : 0;
+    static const int mgroup = std::getenv("STRATA_Q4_MGROUP") ? std::atoi(std::getenv("STRATA_Q4_MGROUP")) : 0;
     if (burst && N == 1) {
         const int nsb = D >> 8;
         const size_t smem = 2048 + static_cast<size_t>(4) * kRB * (((nsb * 262) + 31) & ~15);
         if (act_q8) (lut_mode() != 0 ? k_gemv_burst<false, true, 1> : k_gemv_burst<false, true, 0>)<<<grid, 128, smem, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
         else (lut_mode() != 0 ? k_gemv_burst<false, false, 1> : k_gemv_burst<false, false, 0>)<<<grid, 128, smem, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+    } else if (mgroup && N >= 2 && N <= 8) {
+        if (act_q8) (lut_mode() != 0 ? k_gemv_mg<false, true, 1> : k_gemv_mg<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
+        else (lut_mode() != 0 ? k_gemv_mg<false, false, 1> : k_gemv_mg<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
     } else if (act_q8) (lut_mode() != 0 ? k_gemv<false, true, 1> : k_gemv<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
     else (lut_mode() != 0 ? k_gemv<false, false, 1> : k_gemv<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
 }
@@ -1647,11 +1728,15 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
     (void)E;
     const dim3 grid((D + 4 * kRB - 1) / (4 * kRB), N * top_k);
     static const int burst = std::getenv("STRATA_Q4_BURST") ? std::atoi(std::getenv("STRATA_Q4_BURST")) : 0;
+    static const int mgroup = std::getenv("STRATA_Q4_MGROUP") ? std::atoi(std::getenv("STRATA_Q4_MGROUP")) : 0;
     if (burst && N == 1) {
         const int nsb = I >> 8;
         const size_t smem = 2048 + static_cast<size_t>(4) * kRB * (((nsb * 262) + 31) & ~15);
         if (act_q8) (lut_mode() != 0 ? k_gemv_burst<true, true, 1> : k_gemv_burst<true, true, 0>)<<<grid, 128, smem, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
         else (lut_mode() != 0 ? k_gemv_burst<true, false, 1> : k_gemv_burst<true, false, 0>)<<<grid, 128, smem, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+    } else if (mgroup && N >= 2 && N <= 8) {
+        if (act_q8) (lut_mode() != 0 ? k_gemv_mg<true, true, 1> : k_gemv_mg<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
+        else (lut_mode() != 0 ? k_gemv_mg<true, false, 1> : k_gemv_mg<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
     } else if (act_q8) (lut_mode() != 0 ? k_gemv<true, true, 1> : k_gemv<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
     else (lut_mode() != 0 ? k_gemv<true, false, 1> : k_gemv<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
 }
