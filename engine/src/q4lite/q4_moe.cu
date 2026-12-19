@@ -137,7 +137,12 @@ int lut_mode() {
 template <int C, int L = 0>
 __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
     if constexpr (L == 0) {
-        if constexpr (C == 7) {
+        if constexpr (C == 2 || C == 3) {   // S2LUT: spread of the 4 two-bit fields of every payload byte value (the unpack reads it instead of recomputing the bitwork per use)
+            for (int b = tid; b < 256; b += nt)
+                s_tab[b] = (static_cast<uint32_t>(b) & 3u) | ((static_cast<uint32_t>(b >> 2) & 3u) << 8) |
+                           ((static_cast<uint32_t>(b >> 4) & 3u) << 16) | ((static_cast<uint32_t>(b >> 6) & 3u) << 24);
+            __syncthreads();
+        } else if constexpr (C == 7) {
             for (int i = tid; i < 512; i += nt) s_tab[i] = e8p[i];
             __syncthreads();
         } else if constexpr (C == 1) {
@@ -157,6 +162,13 @@ __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, i
             }
             __syncthreads();
         }
+        return;
+    }
+    if constexpr (C == 2 || C == 3) {   // S2LUT in the constant-table mode too: the shared spread table is the only lookup these codes use
+        for (int b = tid; b < 256; b += nt)
+            s_tab[b] = (static_cast<uint32_t>(b) & 3u) | ((static_cast<uint32_t>(b >> 2) & 3u) << 8) |
+                       ((static_cast<uint32_t>(b >> 4) & 3u) << 16) | ((static_cast<uint32_t>(b >> 6) & 3u) << 24);
+        __syncthreads();
         return;
     }
     if (c_use_const_lut >= 2) return;
@@ -237,6 +249,26 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         const uint64_t win = (lo >> (8 * o)) | ((hi << (63 - 8 * o)) << 1);
         w0 = static_cast<uint32_t>(win);
         w1 = static_cast<uint32_t>(win >> 32);
+    } else if constexpr (C == 2 || C == 3) {   // STRATA_Q4_S2LUT experiment: the 2-bit spread of a payload byte is a shared-memory lookup (bit-identical to dk::load_w8, ~20 ALU ops -> 1 LDS per word); tab == nullptr (the RDNA2 dense kernel) takes the original bitwork path
+        const uint8_t* pl = blk + 6;
+        const int idx0 = 8 * lane;
+        const int nb2 = idx0 >> 2;
+        uint32_t a, b;
+        if (tab) {
+            a = tab[pl[nb2]];
+            b = tab[pl[nb2 + 1]];
+        } else {
+            const uint32_t c0 = pl[nb2], c1 = pl[nb2 + 1];
+            a = (c0 & 3u) | (((c0 >> 2) & 3u) << 8) | (((c0 >> 4) & 3u) << 16) | (((c0 >> 6) & 3u) << 24);
+            b = (c1 & 3u) | (((c1 >> 2) & 3u) << 8) | (((c1 >> 4) & 3u) << 16) | (((c1 >> 6) & 3u) << 24);
+        }
+        if constexpr (C == 3) {
+            const uint32_t hb = pl[64 + (idx0 >> 3)];
+            a |= ((hb & 1u) << 2) | (((hb >> 1) & 1u) << 10) | (((hb >> 2) & 1u) << 18) | (((hb >> 3) & 1u) << 26);
+            b |= (((hb >> 4) & 1u) << 2) | (((hb >> 5) & 1u) << 10) | (((hb >> 6) & 1u) << 18) | (((hb >> 7) & 1u) << 26);
+        }
+        w0 = a;
+        w1 = b;
     } else {
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
