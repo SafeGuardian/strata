@@ -1000,7 +1000,8 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         while (static_cast<int>(b.size()) < n_gen) {
             ++steps;
             const int rem = n_gen - static_cast<int>(b.size());
-            if (rem >= 2 && pos + 12 < eff_ctx) {
+            static const bool no_fused = [] { const char* e = std::getenv("STRATA_SPEC_CHECK_NOFUSED"); return e && e[0] == '1'; }();
+            if (!no_fused && rem >= 2 && pos + 12 < eff_ctx) {
                 int32_t emitted[32]{};
                 int drafted = 0;
                 const int n_emit = backend->dspark_spec_step_greedy(0, next, pos, rem, emitted, &drafted, err);
