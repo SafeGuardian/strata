@@ -972,14 +972,26 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         }
         return true;
     };
-    std::vector<int32_t> a1, a2, b;
-    std::vector<uint64_t> h1, h2;
+    std::vector<int32_t> a1, a2, a3, b;
+    std::vector<uint64_t> h1, h2, h3;
     if (!run_plain(a1, &h1, true) || !run_plain(a2, &h2, false)) return 1;
     int rc = 0;
     size_t plain_diff = 0;
     for (size_t i = 0; i < h1.size(); ++i) if (h1[i] != h2[i]) ++plain_diff;
     printf("[spec-check] plain B=1 twice: tokens %s, logits hashes differ at %zu of %zu steps\n",
            a1 == a2 ? "identical" : "DIFFER", plain_diff, h1.size());
+    {   // warmup experiment: a third plain pass in the same process. If pass 2 and 3 match bitwise but pass 1
+        // differs, the first pass runs in a different memory/layout state (elastic KV growth, graph capture).
+        if (!run_plain(a3, &h3, false)) return 1;
+        size_t d12 = 0, d13 = 0, d23 = 0;
+        for (size_t i = 0; i < h1.size(); ++i) {
+            if (h1[i] != h2[i]) ++d12;
+            if (h1[i] != h3[i]) ++d13;
+            if (h2[i] != h3[i]) ++d23;
+        }
+        printf("[spec-check] plain hash diffs: run1-run2 %zu, run1-run3 %zu, run2-run3 %zu of %zu steps (tokens r2vsr3 %s)\n",
+               d12, d13, d23, h1.size(), a2 == a3 ? "identical" : "DIFFER");
+    }
     if (a1 != a2 || plain_diff) rc = 1;
     {   // one number per run for the repeat-run check: the logits hashes of every plain step and the token ids
         uint64_t fp = 1469598103934665603ull;
@@ -1001,10 +1013,10 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
             ++steps;
             const int rem = n_gen - static_cast<int>(b.size());
             static const bool no_fused = [] { const char* e = std::getenv("STRATA_SPEC_CHECK_NOFUSED"); return e && e[0] == '1'; }();
-            if (!no_fused && rem >= 2 && pos + 12 < eff_ctx) {
+            if (rem >= 2 && pos + 12 < eff_ctx) {
                 int32_t emitted[32]{};
                 int drafted = 0;
-                const int n_emit = backend->dspark_spec_step_greedy(0, next, pos, rem, emitted, &drafted, err);
+                const int n_emit = no_fused ? 0 : backend->dspark_spec_step_greedy(0, next, pos, rem, emitted, &drafted, err);
                 if (n_emit < 0) { fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
                 if (n_emit > 0) {
                     ++spec_steps;
