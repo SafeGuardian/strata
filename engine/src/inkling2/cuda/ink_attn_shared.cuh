@@ -1,6 +1,6 @@
 // engine/src/inkling2/cuda/ink_attn_shared.cuh - split-K verify attention that reads every cached K/V cell ONCE for a group of verify rows.
 //
-// Opt-in (STRATA_INK_VERIFY_SHARED_KV=1|2|4|6|8 = rows per CTA, 1 = 4), default off.  The old k_ink_flash_gqa_splitk launches one CTA per (kv head, split, ROW), so a
+// Opt-in via STRATA_INK_VERIFY_SHARED_KV=1 (host tail) or all, default off.  The old k_ink_flash_gqa_splitk launches one CTA per (kv head, split, ROW), so a
 // verify step of M rows streams the whole global KV M times.  This kernel launches one CTA per (kv head, split, group of RG rows): each K/V cell is loaded once and
 // used by all RG rows of the group (M = 12 -> 2..3 CTAs read it instead of 12).
 //
@@ -24,7 +24,7 @@
 
 namespace strata::ink {
 
-template <int RG>
+template <int RG, bool RegisterQ = false, bool FarBias = false>
 __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
     const float* __restrict__ q,          // [M, 24, 128]
     const float* __restrict__ rel_table,  // [M, 24, 1025]
@@ -82,7 +82,16 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
     // q of the group's rows lives in shared memory (RG * 3 float4 per lane would not fit the registers of the larger groups)
     __shared__ float4 sq[RG][3][32];
     int rto[RG];
-    if (warp == 0) {
+    float4 rq[RG][3];
+    if constexpr (RegisterQ) {
+#pragma unroll
+        for (int i = 0; i < RG; ++i) {
+            const int m = min(g * RG + i, M - 1);
+#pragma unroll
+            for (int r = 0; r < 3; ++r)
+                rq[i][r] = *(const float4*)(q + ((size_t)m * kInkHeads + h0 + r) * kInkHeadDim + lane * 4);
+        }
+    } else if (warp == 0) {
 #pragma unroll
         for (int i = 0; i < RG; ++i) {
             const int m = min(g * RG + i, M - 1);
@@ -93,7 +102,24 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
     }
 #pragma unroll
     for (int i = 0; i < RG; ++i) rto[i] = (min(g * RG + i, M - 1) * kInkHeads + h0) * (kInkRelExtent + 1);
-    __syncthreads();
+    if constexpr (!RegisterQ) __syncthreads();
+
+    // All keys in a distant split use the same clamped table entry.
+    float bias[RG][3];
+    bool far_split = FarBias;
+    if constexpr (FarBias) {
+#pragma unroll
+        for (int i = 0; i < RG; ++i)
+            if (g * RG + i < M && se[i] > qpr[i] - kInkRelExtent + 1) far_split = false;
+        if (far_split) {
+#pragma unroll
+            for (int i = 0; i < RG; ++i) {
+#pragma unroll
+                for (int r = 0; r < 3; ++r)
+                    bias[i][r] = rel_table[rto[i] + r * (kInkRelExtent + 1) + kInkRelExtent];
+            }
+        }
+    }
 
     float mw[RG][3], lw[RG][3], a[RG][3][4];
 #pragma unroll
@@ -133,12 +159,12 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
             float sc[3];
 #pragma unroll
             for (int r = 0; r < 3; ++r) {
-                const float4 q4 = sq[i][r][lane];
+                const float4 q4 = RegisterQ ? rq[i][r] : sq[i][r][lane];
                 float t = __fmul_rn(q4.x, kv4.x);
                 t = __fmaf_rn(q4.y, kv4.y, t);
                 t = __fmaf_rn(q4.z, kv4.z, t);
                 t = __fmaf_rn(q4.w, kv4.w, t);
-                sc[r] = __fmaf_rn(warp_sum(t), scale, rel_table[rto[i] + r * (kInkRelExtent + 1) + dist]);
+                sc[r] = __fmaf_rn(warp_sum(t), scale, far_split ? bias[i][r] : rel_table[rto[i] + r * (kInkRelExtent + 1) + dist]);
             }
 #pragma unroll
             for (int r = 0; r < 3; ++r) {
@@ -203,7 +229,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 inline bool ink_launch_splitk_shared_raw(
     cudaStream_t st, int rg, const float* q, const float* rel_table, const float* sinks, const InkKvVisitDesc& kv, int slot0, const int32_t* q_pos,
-    const float* tree_k, const float* tree_v, const uint8_t* tree_anc, float* part_m, float* part_l, float* part_o, int M, int n_splits);
+    const float* tree_k, const float* tree_v, const uint8_t* tree_anc, float* part_m, float* part_l, float* part_o, int M, int n_splits, int variant = 0);
 
 __global__ void k_shared_selfcheck_fill(float* p, size_t n, uint32_t seed, float amp) {
     for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
@@ -217,8 +243,10 @@ __global__ void k_shared_selfcheck_f16(__half* p, const float* src, size_t n) {
     for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) p[i] = __float2half_rn(src[i]);
 }
 
-inline bool ink_shared_selfcheck(int rg) {
-    constexpr int kCap = 6000, kM = 8, kSp = kInkAttnMaxSplits, kTp0 = 5000;
+inline bool ink_shared_selfcheck(int rg, int variant = 0, int rows = 8) {
+    if (rows < 2 || rows > 8) return false;
+    constexpr int kCap = 6000, kSp = kInkAttnMaxSplits, kTp0 = 5000;
+    const int kM = rows;
     const size_t kv_n = (size_t)kCap * kInkKVHeads * kInkHeadDim, np = (size_t)kM * kInkHeads * kSp;
     float *fk = nullptr, *fv = nullptr, *q = nullptr, *rel = nullptr, *sinks = nullptr, *tk = nullptr, *tv = nullptr, *pm[2] = {}, *pl[2] = {}, *po[2] = {};
     __half *hk = nullptr, *hv = nullptr;
@@ -243,14 +271,14 @@ inline bool ink_shared_selfcheck(int rg) {
         k_shared_selfcheck_fill<<<8, 256>>>(sinks, (size_t)kM * kInkHeads, 5, 8.0f);
         k_shared_selfcheck_fill<<<64, 256>>>(tk, (size_t)kM * kInkKVHeads * kInkHeadDim, 6, 4.0f);
         k_shared_selfcheck_fill<<<64, 256>>>(tv, (size_t)kM * kInkKVHeads * kInkHeadDim, 7, 4.0f);
-        int32_t hp[kM];
+        int32_t hp[8];
         uint8_t ha[32 * kInkMaxTreeDepth] = {}, hd[32] = {};
         for (int i = 0; i < kM; ++i) {   // a chain of 8 nodes: node i sees ancestors 0..i
             hp[i] = kTp0 + i;
             hd[i] = (uint8_t)i;
             for (int d = 0; d <= i && d < kInkMaxTreeDepth; ++d) ha[i * kInkMaxTreeDepth + d] = (uint8_t)d;
         }
-        cudaMemcpy(pos, hp, sizeof(hp), cudaMemcpyHostToDevice);
+        cudaMemcpy(pos, hp, kM * sizeof(*hp), cudaMemcpyHostToDevice);
         cudaMemcpy(anc, ha, sizeof(ha), cudaMemcpyHostToDevice);
         cudaMemcpy(dep, hd, sizeof(hd), cudaMemcpyHostToDevice);
         InkKvVisitDesc kv{};
@@ -258,13 +286,15 @@ inline bool ink_shared_selfcheck(int rg) {
         cudaMemset(pm[0], 0xFF, np * 4); cudaMemset(pl[0], 0xFF, np * 4); cudaMemset(po[0], 0xFF, np * kInkHeadDim * 4);
         cudaMemset(pm[1], 0x00, np * 4); cudaMemset(pl[1], 0x00, np * 4); cudaMemset(po[1], 0x00, np * kInkHeadDim * 4);
         k_ink_flash_gqa_splitk<<<dim3(kInkKVHeads, kSp, kM), 128>>>(q, rel, sinks, kv, nullptr, 0, pos, tk, tv, anc, dep, 0, pm[0], pl[0], po[0], kM, kSp);
-        const bool launched = ink_launch_splitk_shared_raw(0, rg, q, rel, sinks, kv, 0, pos, tk, tv, anc, pm[1], pl[1], po[1], kM, kSp);
+        const bool launched = ink_launch_splitk_shared_raw(0, rg, q, rel, sinks, kv, 0, pos, tk, tv, anc, pm[1], pl[1], po[1], kM, kSp, variant);
         if (launched && cudaDeviceSynchronize() == cudaSuccess) {
             std::vector<float> a(np), b(np), c(np), d(np), e(np * kInkHeadDim), f(np * kInkHeadDim);
-            cudaMemcpy(a.data(), pm[0], np * 4, cudaMemcpyDeviceToHost); cudaMemcpy(b.data(), pm[1], np * 4, cudaMemcpyDeviceToHost);
-            cudaMemcpy(c.data(), pl[0], np * 4, cudaMemcpyDeviceToHost); cudaMemcpy(d.data(), pl[1], np * 4, cudaMemcpyDeviceToHost);
-            cudaMemcpy(e.data(), po[0], np * kInkHeadDim * 4, cudaMemcpyDeviceToHost); cudaMemcpy(f.data(), po[1], np * kInkHeadDim * 4, cudaMemcpyDeviceToHost);
-            same = std::memcmp(a.data(), b.data(), np * 4) == 0 && std::memcmp(c.data(), d.data(), np * 4) == 0 && std::memcmp(e.data(), f.data(), np * kInkHeadDim * 4) == 0;
+            auto read = [](std::vector<float>& dst, const float* src) {
+                return cudaMemcpy(dst.data(), src, dst.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+            };
+            same = read(a, pm[0]) && read(b, pm[1]) && read(c, pl[0]) && read(d, pl[1]) &&
+                   read(e, po[0]) && read(f, po[1]) &&
+                   std::memcmp(a.data(), b.data(), np * 4) == 0 && std::memcmp(c.data(), d.data(), np * 4) == 0 && std::memcmp(e.data(), f.data(), np * kInkHeadDim * 4) == 0;
         }
     }
     cudaGetLastError();
@@ -303,24 +333,51 @@ inline const InkSharedCfg& ink_verify_shared_cfg() {
 // Launch the shared kernel for the given row-group size.  Returns false when it does not apply (the caller launches the old kernel).
 inline bool ink_launch_splitk_shared_raw(
     cudaStream_t st, int rg, const float* q, const float* rel_table, const float* sinks, const InkKvVisitDesc& kv, int slot0, const int32_t* q_pos,
-    const float* tree_k, const float* tree_v, const uint8_t* tree_anc, float* part_m, float* part_l, float* part_o, int M, int n_splits) {
+    const float* tree_k, const float* tree_v, const uint8_t* tree_anc, float* part_m, float* part_l, float* part_o, int M, int n_splits, int variant) {
     if (rg <= 0 || kv.is_swa || M < 2) return false;
-#define INK_SHARED_CASE(R)                                                                                                       \
-    case R: {                                                                                                                    \
+#define INK_SHARED_CASE(ID, R, REG, FAR)                                                                                                       \
+    case ID: {                                                                                                                    \
         const unsigned grid = (unsigned)(kInkKVHeads * n_splits * ((M + R - 1) / R));                                            \
-        k_ink_flash_gqa_splitk_shared<R><<<grid, 128, 0, st>>>(q, rel_table, sinks, kv, slot0, q_pos, tree_k, tree_v, tree_anc, \
+        k_ink_flash_gqa_splitk_shared<R, REG, FAR><<<grid, 128, 0, st>>>(q, rel_table, sinks, kv, slot0, q_pos, tree_k, tree_v, tree_anc, \
                                                                part_m, part_l, part_o, M, n_splits);                             \
         return true;                                                                                                             \
     }
-    switch (rg) {
-        INK_SHARED_CASE(1)
-        INK_SHARED_CASE(2)
-        INK_SHARED_CASE(4)
-        INK_SHARED_CASE(6)
-        INK_SHARED_CASE(8)
+    // Dispatch by (variant, rows). Variant bits select register Q and far bias.
+    switch (variant * 10 + rg) {
+        INK_SHARED_CASE(1, 1, false, false)
+        INK_SHARED_CASE(2, 2, false, false)
+        INK_SHARED_CASE(4, 4, false, false)
+        INK_SHARED_CASE(6, 6, false, false)
+        INK_SHARED_CASE(8, 8, false, false)
+        INK_SHARED_CASE(12, 2, true, false)
+        INK_SHARED_CASE(14, 4, true, false)
+        INK_SHARED_CASE(21, 1, true, true)
+        INK_SHARED_CASE(32, 2, true, true)
+        INK_SHARED_CASE(34, 4, true, true)
         default: return false;
     }
 #undef INK_SHARED_CASE
+}
+
+// Store per runner. A different device must pass its own check.
+struct InkPascalTile {
+    int rows = 0;
+    int variant = 0;
+};
+
+inline InkPascalTile ink_pascal_tile_init() {
+    const char* tile = std::getenv("STRATA_INK_PASCAL_VERIFY_KV_TILE");
+    const char* far = std::getenv("STRATA_INK_PASCAL_LONG_ATTN");
+    const bool cache_bias = far && !std::strcmp(far, "1");
+    int rows = 1;
+    if (tile && (!std::strcmp(tile, "1") || !std::strcmp(tile, "2"))) rows = 2;
+    if (tile && !std::strcmp(tile, "4")) rows = 4;
+    const int variant = (rows > 1 ? 1 : 0) + (cache_bias ? 2 : 0);
+    if (!variant) return {};
+    const bool ok = ink_shared_selfcheck(rows, variant, 8) && ink_shared_selfcheck(rows, variant, 5);
+    std::fprintf(stderr, "[InkCUDA] Pascal verify rows=%d far_bias=%d self-check=%s\n",
+                 rows, int(cache_bias), ok ? "passed" : "failed, disabled");
+    return ok ? InkPascalTile{rows, variant} : InkPascalTile{};
 }
 
 // The runner's call (verify step, global visit): applies the switch and the host-tail rule.
