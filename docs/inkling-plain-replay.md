@@ -38,3 +38,21 @@ and flags for both runs. Do not compare throughput with tracing on.
 If the short case passes, repeat at the shortest failing length. Use
 one generated token for a prefill-only check. Once stable, unset REPLAY
 and TRACE and rerun the original greedy check, including 30K.
+
+## Isolate expert row order
+
+With REPLAY=1, TRACE=1 and NO_GRAPH=1 as above, run a 512-token
+prefill and one generated token in three separate processes. Set
+STRATA_INK_REPLAY_ORDER to 0 (original atomic scatter), 1 (ascending
+pair ID within each expert), then 2 (descending). Only the exact
+STRATA_SPEC_CHECK_REPLAY=1 enables this override. It sorts pairs and
+their corresponding source indices together after scatter for M > 1.
+Use short inputs only. Insertion sort is quadratic per expert.
+
+Compare repeats within each process, then compare the first prefill
+expert_outputs hashes across orders at matching visits with identical
+inputs. Stable but distinct results implicate row placement or math
+paths such as singleton tails. If both orders still drift internally,
+ordering alone cannot explain it. If both become identical, the extra
+launch may also have changed timing. Check synchronization separately.
+Compare intermediate activations by original pair ID, never by bin offset.

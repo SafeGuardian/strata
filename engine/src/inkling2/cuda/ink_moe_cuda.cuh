@@ -469,6 +469,30 @@ __global__ void __launch_bounds__(128) k_ink_moe_bin(
     }
 }
 
+// Diagnostic only. One writer per expert, preserving the actual scatter
+// membership (including any missing/duplicate IDs). The two orders exercise
+// different row assignments with the same counts, offsets and tile schedule.
+__global__ void k_ink_replay_order_pairs(InkMoeTables tb, int P, int order) {
+    INK_PDL_WAIT();
+    const int e = threadIdx.x;
+    const int base = tb.off[e], n = tb.cnt[e];
+    if (n < 2 || base < 0 || base > P - n) return;
+    for (int j = 1; j < n; ++j) {
+        const int pid = tb.pairs[base + j];
+        const int tok = tb.tok_idx[base + j];
+        int i = j;
+        while (i > 0) {
+            const int prev = tb.pairs[base + i - 1];
+            if (order == 1 ? prev <= pid : prev >= pid) break;
+            tb.pairs[base + i] = prev;
+            tb.tok_idx[base + i] = tb.tok_idx[base + i - 1];
+            --i;
+        }
+        tb.pairs[base + i] = pid;
+        tb.tok_idx[base + i] = tok;
+    }
+}
+
 // ============================================================================
 // 2. Deterministic 8-Slot Reduction (y_pair [M, 8, 2304] -> y_out [M, 2304] F32)
 // ============================================================================
@@ -4550,6 +4574,14 @@ inline void launch_ink_moe_dispatch_only(
         const int tvb = ink_tail_cur_visit();
         unsigned long long* tcnt = (tcb.on && tcb.stats && tvb >= 0 && tvb < kInkTailVisits) ? ink_tail_cnt_dev() : nullptr;
         k_ink_moe_bin<<<1, 128, 0, st>>>(experts, ws.topk_idx, M, tile_rows, ws.tb, tcnt, tvb);
+        static const int replay_order = [] {
+            const char* r = std::getenv("STRATA_SPEC_CHECK_REPLAY");
+            const char* o = std::getenv("STRATA_INK_REPLAY_ORDER");
+            if (!r || r[0] != '1' || r[1] || !o) return 0;
+            return (o[0] == '1' || o[0] == '2') && !o[1] ? o[0] - '0' : 0;
+        }();
+        if (replay_order && M > 1)
+            k_ink_replay_order_pairs<<<1, 128, 0, st>>>(ws.tb, M * kInkTopK, replay_order);
     }
     ink_moe_mark(1);
 
