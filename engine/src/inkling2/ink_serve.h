@@ -1446,6 +1446,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                             rq.cur_pos += ne;
                         } else {
                             rq.cur_pos += kept;
+                            // ShortConv already committed ne rows. Never advertise
+                            // the shorter delivered prefix as a live exact match.
+                            if (kept < ne && backend.invalidate_partial_chain()) rq.cached_prefix.clear();
                             if (fin) finish_req(rq, fin);
                         }
                     }

@@ -238,6 +238,8 @@ public:
     // The card table (cuda/ink_sm120_cfg.cuh) decides whether a backend offers it and how; every default here is "not offered",
     // so the serve loop runs its original path on any other backend and on every card with the switches off.
     // supports_batched_dspark(): true only when dspark_spec_step_batched_greedy() may be called.
+    // A verified chain can end before all committed rows are delivered (EOS).
+    virtual bool invalidate_partial_chain() const noexcept { return false; }
     virtual bool supports_batched_dspark() const noexcept { return false; }
     // batched_dspark_prefill_first(): true when all queued prompts should be read before batched decode starts (small-VRAM cards).
     virtual bool batched_dspark_prefill_first() const noexcept { return false; }
