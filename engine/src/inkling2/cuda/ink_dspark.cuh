@@ -10,6 +10,7 @@
 //   - Persistent on-GPU 7-step markov_rank=256 RNN head scoring ONLY K_cand rows of unembed (fits 100% in L2 -> ~10 us/step!)
 //   - Supports BOTH Block-8 linear drafting AND Tree-16 2-branch beam drafting with 100% lossless exact target verification!
 #pragma once
+#include "strata/core/ink_df2_cost.hpp"
 
 #include "ink_runner.cuh"
 #include "ink_dflash2.cuh"   // opt-in DFlash 2 drafter (STRATA_INK_DRAFTER=dflash2); every hook of it below starts with `if (df2)`
@@ -2421,7 +2422,8 @@ struct InkDSpark {
     }
     bool df2_plain_ctx(int apos) const { return df2_ctx_cost(apos) >= 0.5; }
 
-    void draft_chain_tree_df2(int32_t anchor_tok, int apos, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio, float plain_margin, bool full_window = false) {
+    void draft_chain_tree_df2(int32_t anchor_tok, int apos, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio, float plain_margin, bool full_window = false,
+                              strata::core::InkDf2CostV2* cost_v2 = nullptr) {
         max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));
         if (df2_plain_ctx(apos)) {   // a plain step: no draft, no window (the ring keeps being fed by the ingest)
             out_tree = InkTreeSpec{};
@@ -2469,6 +2471,11 @@ struct InkDSpark {
             last_pred_etok = pref_p[best_m - 1];
             last_m = best_m;
         } else if (full_window) {
+            last_pred_etok = pref_p[want - 1];
+            last_m = want;
+        }
+        if (cost_v2) {
+            want = cost_v2->choose(apos, want, std::min(max_nodes, 8), pref_p);
             last_pred_etok = pref_p[want - 1];
             last_m = want;
         }
