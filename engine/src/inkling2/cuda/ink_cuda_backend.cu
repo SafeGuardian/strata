@@ -530,6 +530,9 @@ public:
             return value && std::strcmp(value, "1") == 0;
         };
         df2_adapt_ = sm_cc == 61 && df2_flag("STRATA_INK_PASCAL_DF2_ADAPT");
+        pascal_multi_ = false;
+        pascal_kd_ = 3;
+        pascal_batches_ = 0;
         df2_window_ = df2_adapt_ && df2_flag("STRATA_INK_PASCAL_DF2_WINDOW");
         df2_policy_ = {};
         if (sm_cc < 80) strata::ink::df2_f32_path() = true;   // NV-OLDER: DFlash 2 runs its FP32 / dp4a form below sm_80 (sizing below needs to know)
@@ -934,6 +937,22 @@ public:
         prompt_ckpts_.assign(max_slots_, PromptCkpt{});
         shared_ckpts_.assign(max_slots_, PromptCkpt{});
         slot_hists_.assign(max_slots_, {});
+        // Opt in only with a ring for every configured slot. The existing
+        // Mode-3 kernels verify independent chains in one target forward.
+        if (sm_cc == 61 && df2_flag("STRATA_INK_PASCAL_DF2_MULTI") &&
+            max_slots_ >= 2 && max_slots_ <= 4 && !model_.ls_active &&
+            dspark_ && dspark_->ready && dspark_->df2 && dspark_->df2->ready &&
+            dspark_->df2->max_slots >= max_slots_ && !bspec_ &&
+            !strata::ink::ink_rtx5060ti_cfg(gpu_id_).c64_spec) {
+            const auto& dead = dspark_->df2->slot_dead;
+            pascal_multi_ = std::none_of(dead.begin(), dead.end(), [](char v) { return v != 0; });
+            if (pascal_multi_) {
+                const char* kd = std::getenv("STRATA_INK_PASCAL_DF2_KD");
+                if (kd && kd[0] >= '1' && kd[0] <= '7' && !kd[1]) pascal_kd_ = kd[0] - '0';
+                dspark_->multislot_ready = true;
+                std::fprintf(stderr, "[DF2-MULTI] slots=%d drafts=%d enabled\n", max_slots_, pascal_kd_);
+            }
+        }
         c64_gov_steps_ = 0; c64_gov_emit_sum_ = 0.0; c64_gov_disabled_ = false;
         initialized_ = true;
         {   // the opt-in tail skip (environment): its tables are loaded now, never inside a CUDA graph capture
@@ -971,6 +990,7 @@ public:
         if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;
         if (slot >= 0 && slot < (int)slot_hists_.size()) slot_hists_[slot].clear();
         if (slot == 0) { df2_policy_ = {}; dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
+        if (pascal_multi_ && dspark_ && dspark_->df2) dspark_->df2->reset_slot(slot, 0);
         if (bspec_) bspec_->reset_slot(slot);
     }
 
@@ -1196,6 +1216,7 @@ public:
             }
         }
         // 3. Restore DSpark SWA-1025 context KV + f_rnn row for slot 0
+        if (pascal_multi_ && slot != 0 && dspark_ && dspark_->df2) dspark_->df2->reset_slot(slot, seq_len);
         if (slot == 0 && ck.has_dspark && dspark_ && dspark_->ready && !dspark_->df2) {
             size_t dk_o = 0, dv_o = 0;
             for (int il = 0; il < 3; ++il) {
@@ -1717,6 +1738,7 @@ public:
                             std::vector<int32_t> sls(cmc, slot), ps(cmc);
                             for (int i = 0; i < cmc; ++i) ps[i] = cp0 + i;
                             dspark_->ingest_taps_slots(runner_->d_taps, sls.data(), ps.data(), cmc);
+                            if (pascal_multi_ && slot == 0) dspark_slot_ = 0;
                         }
                     };
                     const bool ok_lm = runner_->can_allvram_macro_prefill()
@@ -1821,6 +1843,7 @@ public:
                     std::vector<int32_t> sls(M, slot), ps(M);
                     for (int k = 0; k < M; ++k) ps[k] = p0 + k;
                     dspark_->ingest_taps_slots(runner_->d_taps, sls.data(), ps.data(), M);
+                    if (pascal_multi_ && slot == 0) dspark_slot_ = 0;
                 }
                 if (taps_out) {
                     std::vector<int> slice(idxs.begin() + off, idxs.begin() + off + M);
@@ -1897,6 +1920,7 @@ public:
             }
             if (batch.capture_taps && dspark_ && dspark_->multislot_ready) {
                 dspark_->ingest_taps_slots(runner_->d_taps, dec_slots.data(), dec_pos.data(), B);
+                if (pascal_multi_ && std::find(dec_slots.begin(), dec_slots.end(), 0) != dec_slots.end()) dspark_slot_ = 0;
             }
             if (taps_out) copy_host_taps(dec_orig);
             std::vector<int> loc_idx, dst_rows;
@@ -2599,7 +2623,14 @@ public:
     bool bspec_ready() const noexcept {
         return initialized_ && !model_.ls_active && dspark_ && dspark_->ready && bspec_ && bspec_->ready;
     }
-    bool supports_batched_dspark() const noexcept override { return bspec_ready() || c64_k8v4_ready(); }
+    bool invalidate_partial_chain() const noexcept override { return pascal_multi_; }
+    bool pascal_multi_ready() const noexcept {
+        return pascal_multi_ && initialized_ && runner_ && dspark_ && dspark_->ready &&
+               dspark_->df2 && dspark_->df2->ready && dspark_->multislot_ready;
+    }
+    bool supports_batched_dspark() const noexcept override {
+        return bspec_ready() || c64_k8v4_ready() || pascal_multi_ready();
+    }
     bool prefers_candidate_rows() const noexcept override { return initialized_ && strata::ink::sm120_cfg(gpu_id_).fast; }
     bool batched_dspark_prefill_first() const noexcept override { return c64_k8v4_ready(); }
     // A burst of prompts: forward_batch_impl runs one forward_seq per slot, and each forward reads every layer's weights (about 32 ms on an A40 for
@@ -2620,6 +2651,20 @@ public:
         std::string& err) override {
         if (bspec_ready()) {
             return spec_step_batched_bspec(B, slots, anchor_toks, anchor_pos, max_emits, max_stride, out_emitted, out_n_emit, out_drafted, err);
+        }
+        if (pascal_multi_ready()) {
+            if (B < 2 || B > max_slots_ || max_stride != 8 || draft_hybrid_now()) return 0;
+            const auto& df = *dspark_->df2;
+            unsigned seen = 0;
+            for (int i = 0; i < B; ++i) {
+                const int s = slots[i];
+                if (s < 0 || s >= max_slots_ || (seen & (1u << s)) || snap_active_[s] ||
+                    df.slot_dead[s] || df.hi[s] != anchor_pos[i] || df.lo[s] >= df.hi[s] ||
+                    max_emits[i] < 2 || dspark_->df2_plain_ctx(anchor_pos[i])) return 0;
+                seen |= 1u << s;
+            }
+            return spec_step_batched_c64(B, slots, anchor_toks, anchor_pos, max_emits,
+                                         out_emitted, out_n_emit, out_drafted, err);
         }
         if (c64_k8v4_ready()) {
             // the K8V4 chain verify writes 8 tokens per slot
@@ -2779,9 +2824,9 @@ public:
         if (B <= 0 || B > max_slots_) return 0;
         if (dspark_->df2 && B > dspark_->df2->max_slots) return 0;   // DFlash 2 keeps context rings for at most STRATA_INK_DFLASH2_SLOTS (16) slots
         const auto& opt5060 = strata::ink::ink_rtx5060ti_cfg(gpu_id_);
-        const int base_kd = std::max(1, std::min(7, opt5060.c64_draft_k));
+        const int base_kd = pascal_multi_ ? pascal_kd_ : std::max(1, std::min(7, opt5060.c64_draft_k));
         const int max_kd_fit = std::max(1, std::min(7, (runner_->max_batch / B) - 1));
-        const int tail_mode = []() { const char* e = strata::ink::sm120_cfg_detail::env2("STRATA_INK_SM120_C64_TAIL_MODE", "STRATA_INK_5060TI_C64_TAIL_MODE"); return (e && *e) ? std::atoi(e) : 1; }();
+        const int tail_mode = pascal_multi_ ? 0 : []() { const char* e = strata::ink::sm120_cfg_detail::env2("STRATA_INK_SM120_C64_TAIL_MODE", "STRATA_INK_5060TI_C64_TAIL_MODE"); return (e && *e) ? std::atoi(e) : 1; }();
         int n_multi = 0;
         for (int b = 0; b < B; ++b) if (max_emit[b] >= 2) ++n_multi;
         int want_kd = base_kd;
@@ -2891,7 +2936,12 @@ public:
             dspark_->ingest_taps_selected(tap_rows.data(), tap_slots.data(), tap_pos.data(), (int)tap_rows.size());
         }
         // 2-step C64 Spec Governor: if random/unpredictable prompts emit < 1.35 tok/slot after 2 steps, cleanly defer to plain B=64!
-        if (++c64_gov_steps_ <= 2) {
+        if (pascal_multi_) {
+            ++pascal_batches_;
+            if (pascal_batches_ == 1 || spec_cfg_.log)
+                std::fprintf(stderr, "[DF2-MULTI] batch=%llu B=%d K=%d emitted=%d\n",
+                             pascal_batches_, B, K, tot_emit);
+        } else if (++c64_gov_steps_ <= 2) {
             c64_gov_emit_sum_ += (double)tot_emit / (double)B;
             if (c64_gov_steps_ == 2 && (c64_gov_emit_sum_ * 0.5) < 1.35) {
                 c64_gov_disabled_ = true;
@@ -3079,6 +3129,9 @@ private:
     std::vector<int32_t> slot0_hist_;
     int dev_cc_ = 90;             // compute capability of the device (the drafter rule: emulated draft steps below sm_80)
     bool draft_forced_ = false;   // --draft on / STRATA_INK_DFLASH2_FORCE=1: the residency-first rule never vetoes the drafter (strata/core/ink_draft_rule.hpp)
+    bool pascal_multi_ = false;
+    int pascal_kd_ = 3;
+    unsigned long long pascal_batches_ = 0;
     bool df2_adapt_ = false, df2_window_ = false;
     strata::core::InkDf2Adaptive df2_policy_{};
     std::vector<std::vector<int32_t>> slot_hists_;
