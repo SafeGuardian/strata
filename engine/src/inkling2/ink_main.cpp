@@ -873,6 +873,73 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         }
         return true;
     };
+    // Plain-only diagnostic. Run 1 supplies every input token for runs 2/3.
+    // Logit row 0 is the prompt's last row. Never accept a near tie as equal.
+    const char* replay = std::getenv("STRATA_SPEC_CHECK_REPLAY");
+    if (replay && !std::strcmp(replay, "1")) {
+        if (n_gen < 1 || V < 2) return 1;
+        std::vector<std::vector<float>> ref;
+        std::vector<int32_t> forced;
+        std::vector<uint64_t> second;
+        int failures = 0;
+        for (int run = 1; run <= 3; ++run) {
+            std::fprintf(stderr, "[replay] run=%d prompt=%d rows=%d\n", run, P, n_gen);
+            if (!prefill()) return 1;
+            int bits = 0, flips = 0, warm_diff = 0;
+            double worst = 0;
+            for (int i = 0; i < n_gen; ++i) {
+                if (i) {
+                    batch.clear();
+                    batch.capture_taps = true;
+                    batch.push(0, P + i - 1, forced[i - 1], true);
+                    if (!backend->forward_batch(batch, logits.data(), nullptr, err)) {
+                        std::fprintf(stderr, "replay decode: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+                const float* row = logits.data();
+                const int top = argmax_f32(row, V);
+                const uint64_t hash = fnv_f32(row, V);
+                if (run == 1) {
+                    ref.emplace_back(row, row + V);
+                    forced.push_back(top);
+                } else if (run == 2) second.push_back(hash);
+                else warm_diff += second[i] != hash;
+
+                const float* base = ref[i].data();
+                const int expected = forced[i];
+                const bool changed = std::memcmp(base, row, sizeof(float) * V) != 0;
+                double max_abs = 0;
+                int at = 0, runner_up = expected == 0 ? 1 : 0;
+                for (int j = 0; j < V; ++j) {
+                    if (!std::isfinite(row[j]) || !std::isfinite(base[j])) {
+                        if (row[j] == base[j] && row[j] < 0 && j != top && j != expected) continue;
+                        std::fprintf(stderr, "[replay] nonfinite run=%d row=%d id=%d\n", run, i, j);
+                        return 1;
+                    }
+                    if (j != expected && base[j] > base[runner_up]) runner_up = j;
+                    const double diff = std::fabs(double(base[j]) - row[j]);
+                    if (diff > max_abs) { max_abs = diff; at = j; }
+                }
+                if (!i || (changed && !bits) || top != expected)
+                    std::fprintf(stderr, "[replay] run=%d row=%d phase=%s hash=%016llx changed=%d max_abs=%.9g at=%d "
+                                 "ref_id=%d got_id=%d ref_margin=%.9g ref_pair=%.9g,%.9g got_pair=%.9g,%.9g\n",
+                                 run, i, i ? "decode" : "prefill", (unsigned long long)hash, int(changed), max_abs, at,
+                                 expected, top, double(base[expected]) - base[runner_up],
+                                 base[expected], base[top], row[expected], row[top]);
+                bits += changed;
+                flips += top != expected;
+                worst = std::max(worst, max_abs);
+            }
+            if (run > 1)
+                std::fprintf(stderr, "[replay] 1-vs-%d differing_rows=%d/%d flips=%d max_abs=%.9g\n",
+                             run, bits, n_gen, flips, worst);
+            if (run == 3) std::fprintf(stderr, "[replay] 2-vs-3 hash_diffs=%d/%d\n", warm_diff, n_gen);
+            failures += bits;
+        }
+        std::fprintf(stderr, "[replay] plain logits %s (speculation not tested)\n", failures ? "DIFFER" : "IDENTICAL");
+        return failures ? 1 : 0;
+    }
     const int kKeep = 16;                      // B = 1 logits kept for the window comparison
     std::vector<std::vector<float>> keep;      // keep[k] = logits after feeding token k of the generated sequence
     auto run_plain = [&](std::vector<int32_t>& out, std::vector<uint64_t>* hashes, bool keep_logits) -> bool {
