@@ -3021,6 +3021,59 @@ struct InkCudaRunner {
     float *d_h_norm = nullptr;        // [max_batch, 2304] final output_norm hidden
     // #6671 diagnostics (STRATA_INK_HASH=1): per row hashes of cur before the MoE (slot 4v), the MoE input (4v+1), the router logits (4v+3), cur at
     // the end of the visit (4v+2) and the final norm (192); visit 0 also q, k, v after the clip (193..195), the attention output (196), the sinks (198)
+    // Single-slot plain replay. Hash whole tensors, including every row of
+    // large prefill chunks. Do not turn on dbg_hash_on: it changes dispatch.
+    struct ReplayTrace {
+        static constexpr int fields = 17;
+        static constexpr int count = 2 + fields * kInkVisits;
+        unsigned long long* device = nullptr;
+        std::vector<std::vector<unsigned long long>> baseline;
+        size_t cursor = 0;
+        int run = 0;
+        bool reported = false;
+
+        void mark(cudaStream_t stream, int index, const float* p, size_t n) {
+            if (!device || !p || !n || n > 0x7ffffe00u || index < 0 || index >= count) return;
+            k_ink_dbg_hash_rows<<<1, 256, 0, stream>>>(p, int(n), device, index, count);
+        }
+
+        void finish(cudaStream_t stream, int pos, int rows, bool graph) {
+            if (!device) return;
+            if (pos == 0) { ++run; cursor = 0; reported = false; }
+            if (run < 1 || run > 3 || reported) return;
+            std::vector<unsigned long long> h(count);
+            INK_CK(cudaStreamSynchronize(stream));
+            INK_CK(cudaMemcpy(h.data(), device, count * sizeof(*device), cudaMemcpyDeviceToHost));
+            if (run == 1) {
+                baseline.push_back(h);
+                // Compare prefill across separate replay processes even when
+                // all repeats within each process match.
+                if (rows > 1 && std::getenv("STRATA_INK_REPLAY_ORDER")) {
+                    for (int i = 1; i + fields <= count - 1; i += fields)
+                        std::fprintf(stderr, "[trace-bin] pos=%d rows=%d visit=%d moe_input=%016llx router=%016llx expert_ids=%016llx expert_weights=%016llx expert_outputs=%016llx\n",
+                                     pos, rows, (i - 1) / fields, h[i+10], h[i+11], h[i+12], h[i+13], h[i+14]);
+                }
+                return;
+            }
+            if (cursor >= baseline.size()) {
+                std::fprintf(stderr, "[trace] unexpected chunk pos=%d rows=%d\n", pos, rows);
+                reported = true;
+                return;
+            }
+            const auto& base = baseline[cursor++];
+            static const char* names[fields] = {"shortconv_in", "q_raw", "k_raw", "v_raw", "q", "k", "v", "attention", "wo",
+                "pre_moe", "moe_input", "router", "expert_ids", "expert_weights", "expert_outputs", "visit_out", "shortconv_out"};
+            for (int i = 0; i < count; ++i) {
+                if (h[i] == base[i]) continue;
+                const int visit = i == 0 || i == count - 1 ? -1 : (i - 1) / fields;
+                const char* name = i == 0 ? "embedding" : i == count - 1 ? "final_norm" : names[(i - 1) % fields];
+                std::fprintf(stderr, "[trace] first vs run1: run=%d pos=%d rows=%d graph=%d visit=%d stage=%s ref=%016llx got=%016llx\n",
+                             run, pos, rows, int(graph), visit, name, base[i], h[i]);
+                reported = true;
+                break;
+            }
+        }
+    } replay_trace;
     bool dbg_hash_on = false;
     int dbg_tap_visit = 0;   // STRATA_INK_HASH_VISIT: the visit whose inner stages (projections, attention, MoE) are hashed
     unsigned long long* d_dbg_hash = nullptr;
@@ -3391,6 +3444,13 @@ struct InkCudaRunner {
         if (m.sm_cc == 61 && !m.ls_active) pascal_schedule.init();
         (void)ink_verify_shared_cfg();   // STRATA_INK_VERIFY_SHARED_KV: read the switch and run its start-up check here, outside any graph capture
         {
+            const char* replay = std::getenv("STRATA_SPEC_CHECK_REPLAY");
+            const char* trace = std::getenv("STRATA_SPEC_CHECK_TRACE");
+            if (replay && !std::strcmp(replay, "1") && trace && !std::strcmp(trace, "1") &&
+                max_slots == 1 && !m.ls_active && !m.ep2_active && m.sm_cc == 61) {
+                INK_CK(cudaMalloc(&replay_trace.device, ReplayTrace::count * sizeof(unsigned long long)));
+                std::fprintf(stderr, "[trace] single-slot Pascal stage hashes enabled\n");
+            }
             const char* hv = std::getenv("STRATA_INK_HASH");
             if (hv && hv[0] == '1') {
                 dbg_hash_on = true;
@@ -4434,10 +4494,14 @@ struct InkCudaRunner {
     }
 
     void reset_slot(int slot) {
+        const int before_reset = kv_dev_ctx;
         elastic_kv.reset_slot(slot);
         if (slot == 0 && max_slots == 1 && kv_vmm && m.elastic_sec4.active() && kv_dev_ctx > 8192) {
             kv_vmm_trim_and_regrow_experts(8192);
         }
+        if (replay_trace.device)
+            std::fprintf(stderr, "[trace] reset slot=%d kv_dev_ctx=%d->%d vmm=%d host_experts=%zu graphs=%zu\n",
+                         slot, before_reset, kv_dev_ctx, int(kv_vmm), (size_t)m.n_host_experts, graph_cache.size());
         constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
         constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
         for (int v = 0; v < kInkVisits; ++v) {
@@ -5196,6 +5260,9 @@ struct InkCudaRunner {
         const bool has_msg = (bank_stp != nullptr);
         const bool exact_x = (mode == 2);
         const size_t n_hid = (size_t)M * kInkHidden;
+        const int trace_base = 1 + visit * ReplayTrace::fields;
+        if (replay_trace.device && mode == 0)
+            replay_trace.mark(st, trace_base, d_sconv_pool[visit], 3 * kInkSconvCh);
         ink_tail_cur_visit() = visit;   // the opt-in tail skip (ink_tail_skip.cuh) reads the visit number at launch time
 
         // 1. Attention-Residual Depth Mix (+ Fused Looped Pre-Attn Msg + CatRMS -> eliminates 48+72 launches!)
@@ -5706,6 +5773,11 @@ struct InkCudaRunner {
             linear_cached(p + ".attn.wv_dv.weight", in_v, d_v_raw, M, share_qkv ? x_q : x_v);
         }
 
+        if (replay_trace.device && mode == 0) {
+            replay_trace.mark(st, trace_base + 1, d_q, (size_t)M * kInkHeads * kInkHeadDim);
+            replay_trace.mark(st, trace_base + 2, d_k_raw, (size_t)M * kInkKVDim);
+            replay_trace.mark(st, trace_base + 3, d_v_raw, (size_t)M * kInkKVDim);
+        }
         if (visit == dbg_tap_visit) { dbg_hash(201, in_q, M, kInkHidden); dbg_hash(199, d_q, M, kInkHeads * kInkHeadDim); dbg_hash(200, d_k_raw, M, kInkKVDim); dbg_hash(202, d_r, M, kInkHeads * kInkDRel); dbg_hash(203, d_gate_attn, M, kInkHeads * kInkHeadDim); }
         // 4. Dynamic K/V ShortConv tap projections on global layers
         if (!is_swa) {
@@ -6231,6 +6303,13 @@ struct InkCudaRunner {
         }
         if (!wo_fp8_done) linear(p + ".attn.wo_ud.weight", d_attn_out, d_wo_raw, M, 0, false, (mode == 2));
         prof_mark_end(4); prof_mark_start();
+        if (replay_trace.device && mode == 0) {
+            replay_trace.mark(st, trace_base + 4, d_q, (size_t)M * kInkHeads * kInkHeadDim);
+            replay_trace.mark(st, trace_base + 5, d_k, (size_t)M * kInkKVDim);
+            replay_trace.mark(st, trace_base + 6, d_v, (size_t)M * kInkKVDim);
+            replay_trace.mark(st, trace_base + 7, d_attn_out, (size_t)M * kInkHeads * kInkHeadDim);
+            replay_trace.mark(st, trace_base + 8, d_wo_raw, n_hid);
+        }
         if (visit == dbg_tap_visit) dbg_hash(209, d_wo_raw, M, kInkHidden);
         if (visit == dbg_tap_visit) { dbg_hash(210, d_sconv_pool[visit] + (size_t)(2 * kInkKVDim) * 3 * max_slots + (size_t)slot0 * 3 * kInkHidden, 1, 3 * kInkHidden); dbg_hash(211, d_cur, M, kInkHidden); }
         const bool is_blk_bnd = (ip % m.man.c.block_size == 0);
@@ -6254,6 +6333,7 @@ struct InkCudaRunner {
             run_sconv_uniform(d_wo_raw, m.d_sconv_attn[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim, 0, !is_blk_bnd);
         }
 
+        if (replay_trace.device && mode == 0) replay_trace.mark(st, trace_base + 9, d_cur, n_hid);
         dbg_hash(visit * 4 + 0, d_cur, M, kInkHidden);
         if (visit == dbg_tap_visit) { dbg_hash(193, d_q, M, kInkHeads * kInkHeadDim); dbg_hash(194, d_k, M, kInkKVDim); dbg_hash(195, d_v, M, kInkKVDim); dbg_hash(196, d_attn_out, M, kInkHeads * kInkHeadDim); dbg_hash(198, d_sinks, M, kInkHeads); }
         // 9. MoE Sublayer: Fused Pre-MLP Mix+CatRMS -> SITU MoE -> Fused Reduce8 + Post-MLP ShortConv4 + Add!
@@ -6347,6 +6427,7 @@ struct InkCudaRunner {
             }
         }
         prof_mark_end(0); prof_mark_start();
+        if (replay_trace.device && mode == 0) replay_trace.mark(st, trace_base + 10, moe_in_ptr, n_hid);
         dbg_hash(visit * 4 + 1, moe_in_ptr, M, kInkHidden);
 
         if (lm_stop_at_router) {
@@ -6466,6 +6547,8 @@ struct InkCudaRunner {
                     moe_in_ptr, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), !fuse_moe_sconv);
             }
             prof_mark_end(5); prof_mark_start();
+            if (replay_trace.device && mode == 0)
+                replay_trace.mark(st, trace_base + 14, cur_moe_ws->y_pair, (size_t)M * kInkTopK * kInkHidden);
             if (visit == dbg_tap_visit) { dbg_hash(204, cur_moe_ws->y_pair, M, kInkTopK * kInkHidden); dbg_hash(205, cur_moe_ws->topk_w, M, kInkTopK); dbg_hash(206, reinterpret_cast<const float*>(cur_moe_ws->topk_idx), M, kInkTopK); }
             if (fuse_moe_sconv) {
                 constexpr int mlp_ch_off = 2 * kInkKVDim + kInkHidden;
@@ -6504,6 +6587,13 @@ struct InkCudaRunner {
             }
         }
         prof_mark_end(2);
+        if (replay_trace.device && mode == 0) {
+            replay_trace.mark(st, trace_base + 11, cur_moe_ws->r_logits, (size_t)M * kInkExperts);
+            replay_trace.mark(st, trace_base + 12, reinterpret_cast<const float*>(cur_moe_ws->topk_idx), (size_t)M * kInkTopK);
+            replay_trace.mark(st, trace_base + 13, cur_moe_ws->topk_w, (size_t)M * kInkTopK);
+            replay_trace.mark(st, trace_base + 15, d_cur, n_hid);
+            replay_trace.mark(st, trace_base + 16, d_sconv_pool[visit], 3 * kInkSconvCh);
+        }
         dbg_hash(visit * 4 + 3, cur_moe_ws->r_logits, M, kInkExperts);
         dbg_hash(visit * 4 + 2, d_cur, M, kInkHidden);
     }
@@ -6549,6 +6639,10 @@ struct InkCudaRunner {
             (const float*)m.trunk_ptr("model.llm.embed_norm.weight"),
             d_tok_ids, has_img_step ? d_is_img : nullptr, has_img_step ? d_img_emb : nullptr, d_cur, M, kInkHidden);
 
+        if (replay_trace.device && mode == 0) {
+            INK_CK(cudaMemsetAsync(replay_trace.device, 0, ReplayTrace::count * sizeof(unsigned long long), st));
+            replay_trace.mark(st, 0, d_cur, n_hid);
+        }
         const float* block_ptrs[8] = {};
         int n_blocks = 0;
         int visit = 0;
@@ -6663,6 +6757,7 @@ struct InkCudaRunner {
             }
             k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
             if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+            if (replay_trace.device && mode == 0) replay_trace.mark(st, ReplayTrace::count - 1, d_h_norm, n_hid);
             dbg_hash(192, d_h_norm, M, kInkHidden);
         }
     }
@@ -7536,11 +7631,13 @@ struct InkCudaRunner {
                 emit_48_visits(M, 0, slot0, p0, want_taps);
             }
             if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(1, m.d_sec4, m.d_experts, st);
+            if (replay_trace.device) replay_trace.finish(st, p0, M, use_cuda_graph);
             if (dbg_hash_on) dbg_hash_print("fwd", M, h_pos, nullptr, tok_ids, nullptr, -1);
             return;
         }
         emit_48_visits(M, 0, slot0, p0, want_taps);
         if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(M <= 16 ? M : 0, m.d_sec4, m.d_experts, st);
+        if (replay_trace.device) replay_trace.finish(st, p0, M, false);
         if (dbg_hash_on) dbg_hash_print("fwd", M, h_pos, nullptr, tok_ids, nullptr, -1);
         if (prof_enabled && !prof_by_call()) {   // STRATA_INK_PROF=1: where one decode step goes (eager, events only), every 100 steps
             prof_flush();
@@ -8191,6 +8288,10 @@ struct InkCudaRunner {
     }
 
     void free_all() {
+        if (replay_trace.device) {
+            cudaFree(replay_trace.device);
+            replay_trace.device = nullptr;
+        }
         hs.free_all();
         if (d_cublas_ws_5090) {
             if (cublas) cublasSetWorkspace(cublas, nullptr, 0);

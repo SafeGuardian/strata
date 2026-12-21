@@ -469,6 +469,30 @@ __global__ void __launch_bounds__(128) k_ink_moe_bin(
     }
 }
 
+// Diagnostic only. One writer per expert, preserving the actual scatter
+// membership (including any missing/duplicate IDs). The two orders exercise
+// different row assignments with the same counts, offsets and tile schedule.
+__global__ void k_ink_replay_order_pairs(InkMoeTables tb, int P, int order) {
+    INK_PDL_WAIT();
+    const int e = threadIdx.x;
+    const int base = tb.off[e], n = tb.cnt[e];
+    if (n < 2 || base < 0 || base > P - n) return;
+    for (int j = 1; j < n; ++j) {
+        const int pid = tb.pairs[base + j];
+        const int tok = tb.tok_idx[base + j];
+        int i = j;
+        while (i > 0) {
+            const int prev = tb.pairs[base + i - 1];
+            if (order == 1 ? prev <= pid : prev >= pid) break;
+            tb.pairs[base + i] = prev;
+            tb.tok_idx[base + i] = tb.tok_idx[base + i - 1];
+            --i;
+        }
+        tb.pairs[base + i] = pid;
+        tb.tok_idx[base + i] = tok;
+    }
+}
+
 // ============================================================================
 // 2. Deterministic 8-Slot Reduction (y_pair [M, 8, 2304] -> y_out [M, 2304] F32)
 // ============================================================================
@@ -2579,12 +2603,44 @@ __device__ __forceinline__ void sk_gu_fused_4lane(
     }
 }
 
-template <int FMT, int MAX_M>
+// Adapted from Norhiro, Niko1221/Strata#6960 (60b01356). One compiled
+// arithmetic path for a singleton tail and every row of a full expert tile.
+template <int FMT>
+__device__ __noinline__ void sk_dn_paired2_one(const uint8_t* pr, const InkQ8_1_G64* h0, int g, float& o0, float& o1) {
+    constexpr int SB = ink_sb_bytes(FMT);
+    constexpr float HALF = ink_sk_half(FMT);
+    constexpr bool HAS_HALF = (FMT != FMT_S8_K && FMT != FMT_S1_5);
+    float y0 = 0.0f, y1 = 0.0f;
+#pragma unroll 1
+    for (int s = 0; s < 9; ++s) {
+        const uint8_t* blk = pr + s * SB;
+        const float eff = f16_to_f32(ld16_u(blk)) * ((float)blk[2 + g] * (1.0f / 255.0f));
+        const int sub_g = s * 4 + g;
+        const bool is_r1 = (sub_g >= 18);
+        const InkQ8_1_G64& xb = h0[is_r1 ? (sub_g - 18) : sub_g];
+        uint32_t w[16];
+        sk_unpack64_g_to_u32<FMT>(blk + 6, g, w);
+        const int32_t isum = dp64_i8_smem(w, xb);
+        const float term = HAS_HALF ? (eff * (xb.d * (float)isum - HALF * xb.s)) : (eff * xb.d * (float)isum);
+        if (is_r1) y1 += term; else y0 += term;
+    }
+    y0 += __shfl_xor_sync(0xFFFFFFFFu, y0, 2); y0 += __shfl_xor_sync(0xFFFFFFFFu, y0, 1);
+    y1 += __shfl_xor_sync(0xFFFFFFFFu, y1, 2); y1 += __shfl_xor_sync(0xFFFFFFFFu, y1, 1);
+    o0 = y0; o1 = y1;
+}
+
+template <int FMT, int MAX_M, bool ExactRows = false>
 __device__ __forceinline__ void sk_dn_paired2_4lane(
     const uint8_t* pr,
     const InkQ8_1_G64* const (&hp)[MAX_M],
     int n_e, int g,
     float (&a0)[MAX_M], float (&a1)[MAX_M]) {
+    if constexpr (ExactRows) {
+#pragma unroll 1
+        for (int m = 0; m < n_e; ++m)
+            sk_dn_paired2_one<FMT>(pr, hp[m], g, a0[m], a1[m]);
+        return;
+    }
     constexpr int SB = ink_sb_bytes(FMT);
     constexpr float HALF = ink_sk_half(FMT);
     constexpr bool HAS_HALF = (FMT != FMT_S8_K && FMT != FMT_S1_5);
@@ -2710,7 +2766,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sk(
     }
 }
 
-template <int MAX_M>
+template <int MAX_M, bool ExactRows = false>
 __global__ void __launch_bounds__(128) k_ink_moe_dn_sk(
     const uint8_t* __restrict__ sec4_base,
     const InkExpertDev* __restrict__ experts,
@@ -2760,13 +2816,13 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sk(
 
         if (pair_r < kInkHidden / 2) {
             switch (ed.dn_code) {
-                case FMT_S2_K: sk_dn_paired2_4lane<FMT_S2_K, MAX_M>(pr, hp, n_e, g, a0, a1); break;
-                case FMT_S3_K: sk_dn_paired2_4lane<FMT_S3_K, MAX_M>(pr, hp, n_e, g, a0, a1); break;
-                case FMT_S4_K: sk_dn_paired2_4lane<FMT_S4_K, MAX_M>(pr, hp, n_e, g, a0, a1); break;
-                case FMT_S5_K: sk_dn_paired2_4lane<FMT_S5_K, MAX_M>(pr, hp, n_e, g, a0, a1); break;
-                case FMT_S6_K: sk_dn_paired2_4lane<FMT_S6_K, MAX_M>(pr, hp, n_e, g, a0, a1); break;
-                case FMT_S8_K: sk_dn_paired2_4lane<FMT_S8_K, MAX_M>(pr, hp, n_e, g, a0, a1); break;
-                case FMT_S1_5: sk_dn_paired2_4lane<FMT_S1_5, MAX_M>(pr, hp, n_e, g, a0, a1); break;
+                case FMT_S2_K: sk_dn_paired2_4lane<FMT_S2_K, MAX_M, ExactRows>(pr, hp, n_e, g, a0, a1); break;
+                case FMT_S3_K: sk_dn_paired2_4lane<FMT_S3_K, MAX_M, ExactRows>(pr, hp, n_e, g, a0, a1); break;
+                case FMT_S4_K: sk_dn_paired2_4lane<FMT_S4_K, MAX_M, ExactRows>(pr, hp, n_e, g, a0, a1); break;
+                case FMT_S5_K: sk_dn_paired2_4lane<FMT_S5_K, MAX_M, ExactRows>(pr, hp, n_e, g, a0, a1); break;
+                case FMT_S6_K: sk_dn_paired2_4lane<FMT_S6_K, MAX_M, ExactRows>(pr, hp, n_e, g, a0, a1); break;
+                case FMT_S8_K: sk_dn_paired2_4lane<FMT_S8_K, MAX_M, ExactRows>(pr, hp, n_e, g, a0, a1); break;
+                case FMT_S1_5: sk_dn_paired2_4lane<FMT_S1_5, MAX_M, ExactRows>(pr, hp, n_e, g, a0, a1); break;
                 default: break;
             }
             if (g == 0) {
@@ -2848,7 +2904,7 @@ __global__ void __launch_bounds__(128, (FMT == FMT_S1_5 ? 2 : (MAX_M == 1 ? 6 : 
     }
 }
 
-template <int FMT, int MAX_M>
+template <int FMT, int MAX_M, bool ExactRows = false>
 __global__ void __launch_bounds__(128, (FMT == FMT_S1_5 ? 2 : (MAX_M == 1 ? 6 : (MAX_M <= 4 ? 5 : 2)))) k_ink_moe_dn_sk_fmt(
     const uint8_t* __restrict__ sec4_base,
     const InkExpertDev* __restrict__ experts,
@@ -2896,7 +2952,7 @@ __global__ void __launch_bounds__(128, (FMT == FMT_S1_5 ? 2 : (MAX_M == 1 ? 6 : 
                 hp[m] = (m < n_e) ? (h_sk + (size_t)(row0 + off_m + m) * (kInkInter / 64)) : nullptr;
         }
         if (pair_r < kInkHidden / 2) {
-            sk_dn_paired2_4lane<FMT, MAX_M>(pr, hp, n_e, g, a0, a1);
+            sk_dn_paired2_4lane<FMT, MAX_M, ExactRows>(pr, hp, n_e, g, a0, a1);
             if (g == 0) {
 #pragma unroll
                 for (int m = 0; m < MAX_M; ++m) {
@@ -4331,19 +4387,39 @@ inline void launch_ink_moe_gu_sk_mask(
     if (mask & (1u << FMT_S8_K)) k_ink_moe_gu_sk_fmt<FMT_S8_K, MAX_M><<<grid, 128, 0, st>>>(sec4_base, experts, tb, x_sk, h_f32);
 }
 
+template <int MAX_M, bool ExactRows>
+inline void launch_ink_moe_dn_sk_mask_impl(
+    dim3 grid, cudaStream_t st, uint32_t mask,
+    const uint8_t* sec4_base, const InkExpertDev* experts, InkMoeTables tb,
+    const InkQ8_1_G64* h_sk, const float* topk_w, float* y_pair) {
+    if (mask == 0) { k_ink_moe_dn_sk<MAX_M, ExactRows><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair); return; }
+    if (mask & (1u << FMT_S1_5)) k_ink_moe_dn_sk_fmt<FMT_S1_5, MAX_M, ExactRows><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
+    if (mask & (1u << FMT_S2_K)) k_ink_moe_dn_sk_fmt<FMT_S2_K, MAX_M, ExactRows><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
+    if (mask & (1u << FMT_S3_K)) k_ink_moe_dn_sk_fmt<FMT_S3_K, MAX_M, ExactRows><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
+    if (mask & (1u << FMT_S4_K)) k_ink_moe_dn_sk_fmt<FMT_S4_K, MAX_M, ExactRows><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
+    if (mask & (1u << FMT_S5_K)) k_ink_moe_dn_sk_fmt<FMT_S5_K, MAX_M, ExactRows><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
+    if (mask & (1u << FMT_S6_K)) k_ink_moe_dn_sk_fmt<FMT_S6_K, MAX_M, ExactRows><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
+    if (mask & (1u << FMT_S8_K)) k_ink_moe_dn_sk_fmt<FMT_S8_K, MAX_M, ExactRows><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
+}
+
+// Read once before graph capture. Changing the mode requires a new process.
+inline bool ink_sk_dn_exact_rows() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_INK_SK_DN_EXACT");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
+
 template <int MAX_M>
 inline void launch_ink_moe_dn_sk_mask(
     dim3 grid, cudaStream_t st, uint32_t mask,
     const uint8_t* sec4_base, const InkExpertDev* experts, InkMoeTables tb,
     const InkQ8_1_G64* h_sk, const float* topk_w, float* y_pair) {
-    if (mask == 0) { k_ink_moe_dn_sk<MAX_M><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair); return; }
-    if (mask & (1u << FMT_S1_5)) k_ink_moe_dn_sk_fmt<FMT_S1_5, MAX_M><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
-    if (mask & (1u << FMT_S2_K)) k_ink_moe_dn_sk_fmt<FMT_S2_K, MAX_M><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
-    if (mask & (1u << FMT_S3_K)) k_ink_moe_dn_sk_fmt<FMT_S3_K, MAX_M><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
-    if (mask & (1u << FMT_S4_K)) k_ink_moe_dn_sk_fmt<FMT_S4_K, MAX_M><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
-    if (mask & (1u << FMT_S5_K)) k_ink_moe_dn_sk_fmt<FMT_S5_K, MAX_M><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
-    if (mask & (1u << FMT_S6_K)) k_ink_moe_dn_sk_fmt<FMT_S6_K, MAX_M><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
-    if (mask & (1u << FMT_S8_K)) k_ink_moe_dn_sk_fmt<FMT_S8_K, MAX_M><<<grid, 128, 0, st>>>(sec4_base, experts, tb, h_sk, topk_w, y_pair);
+    if (ink_sk_dn_exact_rows())
+        launch_ink_moe_dn_sk_mask_impl<MAX_M, true>(grid, st, mask, sec4_base, experts, tb, h_sk, topk_w, y_pair);
+    else
+        launch_ink_moe_dn_sk_mask_impl<MAX_M, false>(grid, st, mask, sec4_base, experts, tb, h_sk, topk_w, y_pair);
 }
 
 // Standalone Top-8 / 128 exact sigmoid router (shared by single-GPU, hybrid, and Dual-GPU EP!)
@@ -4550,6 +4626,14 @@ inline void launch_ink_moe_dispatch_only(
         const int tvb = ink_tail_cur_visit();
         unsigned long long* tcnt = (tcb.on && tcb.stats && tvb >= 0 && tvb < kInkTailVisits) ? ink_tail_cnt_dev() : nullptr;
         k_ink_moe_bin<<<1, 128, 0, st>>>(experts, ws.topk_idx, M, tile_rows, ws.tb, tcnt, tvb);
+        static const int replay_order = [] {
+            const char* r = std::getenv("STRATA_SPEC_CHECK_REPLAY");
+            const char* o = std::getenv("STRATA_INK_REPLAY_ORDER");
+            if (!r || r[0] != '1' || r[1] || !o) return 0;
+            return (o[0] == '1' || o[0] == '2') && !o[1] ? o[0] - '0' : 0;
+        }();
+        if (replay_order && M > 1)
+            k_ink_replay_order_pairs<<<1, 128, 0, st>>>(ws.tb, M * kInkTopK, replay_order);
     }
     ink_moe_mark(1);
 
