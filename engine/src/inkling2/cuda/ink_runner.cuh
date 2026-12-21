@@ -6471,7 +6471,38 @@ struct InkCudaRunner {
     }
 
     // ---- Full 48-Visit Body (Capturable inside a SINGLE CUDA Graph on single GPU, or Pipeline Layer-Split on 2..4 GPUs!) ----
+    // Opt-in eager diagnostics. Report one complete body per line so changing
+    // verify sizes and intervening prefill calls never share a denominator.
+    bool prof_by_call() const {
+        if (!prof_enabled || use_cuda_graph || m.ls_active) return false;
+        static const bool enabled = [] {
+            const char* e = std::getenv("STRATA_INK_PROF_BY_CALL");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        return enabled;
+    }
     void emit_48_visits(int M, int mode, int slot0, int tree_p0, bool want_taps) {
+        if (!prof_by_call()) {
+            emit_48_body(M, mode, slot0, tree_p0, want_taps);
+            return;
+        }
+        // Unembed runs outside the visits. Exclude its pending events instead
+        // of attributing the previous token's head to this forward pass.
+        prof_flush();
+        prof_reset();
+        emit_48_body(M, mode, slot0, tree_p0, want_taps);
+        const bool measured = !prof_pairs.empty();
+        prof_flush();
+        if (measured && (mode != 0 || M == 1 || prof_prefill)) {
+            const char* kind = mode == 2 ? "VERIFY" : mode == 1 ? "BATCH" :
+                               mode == 3 ? "MULTICHAIN" : M == 1 ? "DECODE" : "PREFILL";
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "BODY-%s-M%d", kind, M);
+            prof_print(tag, 1);
+        }
+        prof_reset();
+    }
+    void emit_48_body(int M, int mode, int slot0, int tree_p0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         const size_t n_hid = (size_t)M * kInkHidden;
         const auto& ei = m.tinfo("model.llm.embed.weight");
@@ -7399,7 +7430,7 @@ struct InkCudaRunner {
         }
         emit_48_visits(M, 3, 0, 0, want_taps);
         mc_kv_pf_active = false;
-        if (prof_enabled) {
+        if (prof_enabled && !prof_by_call()) {
             prof_flush();
             static int mc_pf = 0;
             if (++mc_pf <= 3 || (mc_pf % 10 == 0)) {
@@ -7473,7 +7504,7 @@ struct InkCudaRunner {
         emit_48_visits(M, 0, slot0, p0, want_taps);
         if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(M <= 16 ? M : 0, m.d_sec4, m.d_experts, st);
         if (dbg_hash_on) dbg_hash_print("fwd", M, h_pos, nullptr, tok_ids, nullptr, -1);
-        if (prof_enabled) {   // STRATA_INK_PROF=1: where one decode step goes (eager, events only), every 100 steps
+        if (prof_enabled && !prof_by_call()) {   // STRATA_INK_PROF=1: where one decode step goes (eager, events only), every 100 steps
             prof_flush();
             if (M != 1) {
                 if (prof_prefill && M >= 64) {   // STRATA_INK_PROF=2: one line per prefill chunk (the phases of this chunk, ms)
@@ -7761,7 +7792,7 @@ struct InkCudaRunner {
         }
         emit_48_visits(B, 1, 0, 0, want_taps);
         if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(B, m.d_sec4, m.d_experts, st);
-        if (prof_enabled) {   // STRATA_INK_PROF=1: the batched decode step, every 50 steps
+        if (prof_enabled && !prof_by_call()) {   // STRATA_INK_PROF=1: the batched decode step, every 50 steps
             prof_flush();
             if (++prof_steps % 50 == 0) {
                 char tag[32];
