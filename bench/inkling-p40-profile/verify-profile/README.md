@@ -32,3 +32,13 @@ Codebooks are host-mapped, not in VRAM — relevant to the PR #7 item.
 4096: M8 ~91-92. 16384: M8 ~95-100. Cost split at M8/16K (ms):
 dense_qkv ~14, attn ~13-16, moe-remainder ~15, MoE parts gu ~23 + dn ~13 (moeparts.csv),
 res_ctrl ~5.5, dense_wo ~4.
+
+## Greedy identity (spec-check, 256 tokens, real-code prompts)
+
+- 4200 tokens: speculative ids identical to plain.
+- 16400 tokens: speculative ids identical to plain (raw/speccheck-16k.log).
+- 22300 tokens: speculative ids identical to plain (raw/speccheck-22k.log).
+- The harness RESULT line reads DIFFERS in every run because its bitwise-logits bar is
+  unreachable on this build at all: plain-B=1 run twice against itself already differs in
+  logits hashes at 255 of 255 steps (GPU reduction-order non-determinism). Argmax tokens
+  are identical everywhere, which is the meaningful gate.
