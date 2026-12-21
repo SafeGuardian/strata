@@ -3044,7 +3044,17 @@ struct InkCudaRunner {
             std::vector<unsigned long long> h(count);
             INK_CK(cudaStreamSynchronize(stream));
             INK_CK(cudaMemcpy(h.data(), device, count * sizeof(*device), cudaMemcpyDeviceToHost));
-            if (run == 1) { baseline.push_back(h); return; }
+            if (run == 1) {
+                baseline.push_back(h);
+                // Compare prefill across separate replay processes even when
+                // all repeats within each process match.
+                if (rows > 1 && std::getenv("STRATA_INK_REPLAY_ORDER")) {
+                    for (int i = 1; i + fields <= count - 1; i += fields)
+                        std::fprintf(stderr, "[trace-bin] pos=%d rows=%d visit=%d moe_input=%016llx router=%016llx expert_ids=%016llx expert_weights=%016llx expert_outputs=%016llx\n",
+                                     pos, rows, (i - 1) / fields, h[i+10], h[i+11], h[i+12], h[i+13], h[i+14]);
+                }
+                return;
+            }
             if (cursor >= baseline.size()) {
                 std::fprintf(stderr, "[trace] unexpected chunk pos=%d rows=%d\n", pos, rows);
                 reported = true;
