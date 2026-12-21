@@ -1201,12 +1201,16 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             continue;
         }
 
-        // 2. Fast-path: Single-stream DSpark Adaptive Beam Tree (greedy) / Block-8 Rejection Sampling (temperature >= 0) (#6633)!
+        const bool owned_df2 = use_dspark && n_active == 1 && spec_tree &&
+            reqs[sole_slot].s.greedy() && !reqs[sole_slot].s.penalties() &&
+            reqs[sole_slot].cur_pos + 12 < eff_max_ctx &&
+            backend.adaptive_df2_greedy(reqs[sole_slot].slot, reqs[sole_slot].cur_pos);
+        // Single-stream fast path. Only one governor may schedule plain steps.
         if (use_dspark && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
             reqs[sole_slot].generated + 2 <= reqs[sole_slot].max_new &&
             reqs[sole_slot].cur_pos + 8 < eff_max_ctx &&
-            !backend.draft_plain_now(reqs[sole_slot].cur_pos) &&   // the one drafter rule: a plain step skips the whole block (the tree step AND the dspark_draft path below)
-            !(spec_adapt && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))) {
+            (owned_df2 || (!backend.draft_plain_now(reqs[sole_slot].cur_pos) &&
+                !(spec_adapt && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))))) {
             auto& rq = reqs[sole_slot];
             // 2a. Zero-D2H fused greedy Beam Tree speculative step (when greedy, no penalties, and headroom >= 12)
             if (spec_tree && rq.s.greedy() && !rq.s.penalties() && rq.cur_pos + 12 < eff_max_ctx) {
@@ -1223,7 +1227,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 }
                 if (n_emit > 0) {
                     rq.drafts_offered += drafted;
-                    if (spec_adapt) gov_step(rq, n_emit, (now_s() - gov_t0) * 1000.0);
+                    if (spec_adapt && !owned_df2) gov_step(rq, n_emit, (now_s() - gov_t0) * 1000.0);
                     int kept = 0;
                     bool done = false;
                     const char* fin = nullptr;
@@ -1312,7 +1316,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             std::string derr;
             const int max_d = std::min(7, rq.max_new - rq.generated - 1);
             const double gov_b0 = now_s();
-            int nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
+            int nd = owned_df2 ? 0 : backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
             if (nd > 0) {
                 backend.snapshot_slot(rq.slot);
                 batch.clear();
