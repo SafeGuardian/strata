@@ -24,7 +24,7 @@
 
 namespace strata::ink {
 
-template <int RG, bool RegisterQ = false, bool FarBias = false>
+template <int RG, bool RegisterQ = false, bool FarBias = false, bool OneExp = false>
 __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
     const float* __restrict__ q,          // [M, 24, 128]
     const float* __restrict__ rel_table,  // [M, 24, 1025]
@@ -169,8 +169,18 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
 #pragma unroll
             for (int r = 0; r < 3; ++r) {
                 const float mn = fmaxf(mw[i][r], sc[r]);
-                const float al = __expf(mw[i][r] - mn);
-                const float p  = __expf(sc[r] - mn);
+                float al, p;
+                if constexpr (OneExp) {
+                    // For finite scores one argument is zero. Keep the same
+                    // subtraction order and the original FMA sequence below.
+                    const bool rises = sc[r] > mw[i][r];
+                    const float w = __expf((rises ? mw[i][r] : sc[r]) - mn);
+                    al = rises ? w : 1.0f;
+                    p = rises ? 1.0f : w;
+                } else {
+                    al = __expf(mw[i][r] - mn);
+                    p = __expf(sc[r] - mn);
+                }
                 lw[i][r] = __fmaf_rn(lw[i][r], al, p);
                 a[i][r][0] = __fmaf_rn(p, vv4.x, __fmul_rn(a[i][r][0], al));
                 a[i][r][1] = __fmaf_rn(p, vv4.y, __fmul_rn(a[i][r][1], al));
@@ -338,11 +348,11 @@ inline bool ink_launch_splitk_shared_raw(
 #define INK_SHARED_CASE(ID, R, REG, FAR)                                                                                                       \
     case ID: {                                                                                                                    \
         const unsigned grid = (unsigned)(kInkKVHeads * n_splits * ((M + R - 1) / R));                                            \
-        k_ink_flash_gqa_splitk_shared<R, REG, FAR><<<grid, 128, 0, st>>>(q, rel_table, sinks, kv, slot0, q_pos, tree_k, tree_v, tree_anc, \
+        k_ink_flash_gqa_splitk_shared<R, REG, FAR, (ID >= 40)><<<grid, 128, 0, st>>>(q, rel_table, sinks, kv, slot0, q_pos, tree_k, tree_v, tree_anc, \
                                                                part_m, part_l, part_o, M, n_splits);                             \
         return true;                                                                                                             \
     }
-    // Dispatch by (variant, rows). Variant bits select register Q and far bias.
+    // Dispatch by (variant, rows). Variant bits select register Q, far bias and one-exp softmax.
     switch (variant * 10 + rg) {
         INK_SHARED_CASE(1, 1, false, false)
         INK_SHARED_CASE(2, 2, false, false)
@@ -354,6 +364,9 @@ inline bool ink_launch_splitk_shared_raw(
         INK_SHARED_CASE(21, 1, true, true)
         INK_SHARED_CASE(32, 2, true, true)
         INK_SHARED_CASE(34, 4, true, true)
+        INK_SHARED_CASE(42, 2, false, false)
+        INK_SHARED_CASE(52, 2, true, false)
+        INK_SHARED_CASE(72, 2, true, true)
         default: return false;
     }
 #undef INK_SHARED_CASE
@@ -379,6 +392,37 @@ inline InkPascalTile ink_pascal_tile_init() {
                  rows, int(cache_bias), ok ? "passed" : "failed, disabled");
     return ok ? InkPascalTile{rows, variant} : InkPascalTile{};
 }
+
+// The graph cache keys on M, not live position. Never bake a request's
+// current context length into a graph that may serve another request.
+struct InkPascalSchedule {
+    InkPascalTile by_m[9]{};
+
+    void init() {
+        const auto enabled = [](const char* key) {
+            const char* v = std::getenv(key);
+            return v && !std::strcmp(v, "1");
+        };
+        const bool automatic = enabled("STRATA_INK_PASCAL_ATTN_AUTO");
+        const bool single = enabled("STRATA_INK_PASCAL_ONE_EXP");
+        if (!automatic && !single) {
+            const auto tile = ink_pascal_tile_init();
+            for (int m = 2; m <= 8; ++m) by_m[m] = tile;
+            return;
+        }
+        // ONE_EXP alone uses the two-row shared-Q control. AUTO keeps
+        // small M on the plain path and switches to register Q at M6.
+        const bool far = enabled("STRATA_INK_PASCAL_LONG_ATTN");
+        for (int m = automatic ? 4 : 2; m <= 8; ++m) {
+            const bool reg = automatic && m >= 6;
+            const int v = (reg ? 1 : 0) | (reg && far ? 2 : 0) | (single ? 4 : 0);
+            const bool ok = ink_shared_selfcheck(2, v, m);
+            std::fprintf(stderr, "[InkCUDA] Pascal schedule M=%d variant=%d self-check=%s\n",
+                         m, v, ok ? "passed" : "failed, disabled");
+            if (ok) by_m[m] = {2, v};
+        }
+    }
+};
 
 // The runner's call (verify step, global visit): applies the switch and the host-tail rule.
 inline bool ink_launch_splitk_shared(

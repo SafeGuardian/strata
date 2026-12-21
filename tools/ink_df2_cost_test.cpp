@@ -24,7 +24,39 @@ static void trial(double m4, double m8, int winner) {
     assert(p.begin(pos) == 0);
 }
 
+static void check_v2() {
+    strata::core::InkDf2CostV2 p;
+    const double high[] = {1,2,3,4,5,6,7,8};
+    const double low[] = {1,2,3,3,3,3,3,3};
+    int pos = 22000;
+    for (int i = 0; i < 3; ++i) {
+        assert(p.choose(pos, 4, 8, high) == 4);
+        p.observe(pos, 4, 4, i ? 80 : 999);
+        pos += 4;
+    }
+    assert(p.stats[4].ms == 80);
+    assert(p.choose(pos, 4, 8, high) == 8);
+    assert(p.choose(pos, 4, 8, low) == 3);
+    assert(p.choose(pos, 2, 8, high) == 2);
+    for (int cap = 3; cap <= 8; ++cap)
+        assert(p.choose(pos, 3, cap, high) == cap);
+    // Expensive wide verification must eventually lose to a narrower prefix.
+    p.observe(pos, 8, 2, 300);
+    pos += 2;
+    assert(p.choose(pos, 4, 8, high) == 8);
+    p.observe(pos, 8, 2, 300);
+    pos += 2;
+    assert(p.choose(pos, 4, 8, high) < 8);
+    assert(p.choose(pos + 100, 4, 8, high) == 4 && p.steps == 0);
+    p.observe(pos + 100, 4, 3, std::numeric_limits<double>::quiet_NaN());
+    assert(p.next == -1);
+    p.choose(24575, 4, 8, high);
+    p.observe(24575, 4, 3, 60);
+    assert(p.choose(24578, 4, 8, high) == 4 && p.steps == 0);
+}
+
 int main() {
+    check_v2();
     trial(60, 130, 1);
     trial(70, 120, 2);
     trial(79, 159, 0);
