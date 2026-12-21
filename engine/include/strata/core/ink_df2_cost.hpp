@@ -58,6 +58,11 @@ struct InkDf2CostV2 {
     int selected = 0;
     double prediction = 0, unit_ms = 0;
 
+    void reset() {
+        for (int i = 0; i < 9; ++i) stats[i] = {};
+        next = bucket = -1; steps = 0; selected = 0; prediction = 0; unit_ms = 0;
+    }
+
     static double units(int m) { return 4.0 + m; }  // fixed overhead + marginal row prior
 
     double rate(int m, double expected) const {
@@ -71,7 +76,7 @@ struct InkDf2CostV2 {
     }
 
     int choose(int pos, int native, int cap, const double* prefix) {
-        if (next != pos || bucket != pos / 8192) *this = {};
+        if (next != pos || bucket != pos / 8192) reset();
         bucket = pos / 8192;
         selected = native;
         if (steps >= 3 && unit_ms > 0 && native >= 3) {
@@ -94,7 +99,7 @@ struct InkDf2CostV2 {
     void observe(int pos, int m, int n, double ms) {
         if (m < 1 || m > 8 || m != selected || n < 1 || n > m ||
             !(ms > 0) || !std::isfinite(ms)) {
-            *this = {};
+            reset();
             return;
         }
         next = pos + n;
