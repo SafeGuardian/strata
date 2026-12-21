@@ -235,6 +235,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
 
     double t_dec0 = now_s();
     int total_gen = 0;
+    long st_cycles = 0, st_drafted = 0, st_emitted = 0, st_fallback = 0;
     if (use_dspark && P == 1) {
         int cur_pos = prompt_len;
         while (total_gen < gen_len && cur_pos < eff_ctx) {
@@ -246,6 +247,9 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                     0, next_tok[0], cur_pos, rem, emitted, &drafted, err);
                 if (n_emit < 0) { fprintf(stderr, "bench spec err: %s\n", err.c_str()); return 1; }
                 if (n_emit > 0) {
+                    ++st_cycles;
+                    st_drafted += drafted;
+                    st_emitted += n_emit;
                     next_tok[0] = emitted[n_emit - 1];
                     cur_pos += n_emit;
                     total_gen += n_emit;
@@ -263,6 +267,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
             next_tok[0] = best;
             ++total_gen;
+            ++st_fallback;
         }
     } else if (use_dspark && P >= 2 && backend->supports_batched_dspark()) {
         // One multi-user drafting hook for every RTX 50 card (ink_backend.h): C2..C64 batched speculative decode, then the tail one token at a time.
@@ -376,6 +381,12 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
            backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
+    if (st_cycles + st_fallback > 0) {
+        printf("[bench-stats] spec_cycles=%ld drafted=%ld emitted=%ld fallback=%ld acc_per_draft=%.3f emit_per_cycle=%.2f\n",
+               st_cycles, st_drafted, st_emitted, st_fallback,
+               st_drafted ? (double)(st_emitted - st_cycles) / (double)st_drafted : 0.0,
+               st_cycles ? (double)st_emitted / (double)st_cycles : 0.0);
+    }
     return 0;
 }
 
