@@ -2954,6 +2954,7 @@ struct InkCudaModel {
 // InkCudaRunner: Full 48-Visit Forward, Continuous Batching (B=1..64), Tree-16, CUDA Graphs!
 // ============================================================================
 struct InkCudaRunner {
+    InkPascalTile pascal_tile{};
     InkCudaModel& m;
     cudaStream_t st = nullptr;
     cublasHandle_t cublas = nullptr;
@@ -3386,6 +3387,7 @@ struct InkCudaRunner {
         cur_moe_ws = &moe_ws;
 
         INK_CK(cudaSetDevice(m.primary_gpu));
+        pascal_tile = m.sm_cc == 61 && !m.ls_active ? ink_pascal_tile_init() : InkPascalTile{};
         (void)ink_verify_shared_cfg();   // STRATA_INK_VERIFY_SHARED_KV: read the switch and run its start-up check here, outside any graph capture
         {
             const char* hv = std::getenv("STRATA_INK_HASH");
@@ -5998,7 +6000,10 @@ struct InkCudaRunner {
                         p0_val, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
                 } else {
                     // opt-in (STRATA_INK_VERIFY_SHARED_KV, off by default; LCTX, f-lctx 1cb531beb): a global-visit verify step reads each KV cell once for a group of rows; bit-identical partials
-                    if (!(mode == 2 && ink_launch_splitk_shared(st, d_q, d_rel_table, d_sinks, kv_desc[visit], slot0, d_pos, d_k, d_v,
+                    const bool tiled = mode == 2 && M <= 8 && pascal_tile.rows &&
+                        ink_launch_splitk_shared_raw(st, pascal_tile.rows, d_q, d_rel_table, d_sinks, kv_desc[visit],
+                            slot0, d_pos, d_k, d_v, d_tree_anc, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp, pascal_tile.variant);
+                    if (!tiled && !(mode == 2 && ink_launch_splitk_shared(st, d_q, d_rel_table, d_sinks, kv_desc[visit], slot0, d_pos, d_k, d_v,
                                                                 d_tree_anc, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp))) {
                     static const bool rows_first = [] {
                         const char* e = std::getenv("STRATA_INK_PASCAL_KV_ROWS");
