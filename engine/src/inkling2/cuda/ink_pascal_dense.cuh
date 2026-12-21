@@ -54,6 +54,111 @@ __global__ void __launch_bounds__(128) direct_m1(InkMultiProj mp, const float* _
     if (!lane) y[local] = v;
 }
 
+// Exact-width small batches on sm_61. One half warp per output row.
+// Both tile widths divide K=2304 and K=3072. Each lane keeps its original
+// sequence of products, including across tile boundaries.
+template<int Rows>
+__device__ __forceinline__ void store_rows(float (&acc)[Rows], float* y,
+                                          int n, int row, float scale) {
+    // All lanes participate even if the last half warp has no output.
+    #pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+        float v = acc[m];
+        #pragma unroll
+        for (int d = 8; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        if (y && !(threadIdx.x & 15)) y[m * n + row] = v * scale;
+    }
+}
+
+template<int Rows>
+__global__ void __launch_bounds__(128) verify_b16(InkMultiProj mp, const float* __restrict__ x, int K) {
+    INK_PDL_WAIT();
+    const int tid = threadIdx.x, lane = tid & 15;
+    const uint8_t* w;
+    float* y;
+    int n, row;
+    const bool valid = ink_resolve_multi_proj(mp, blockIdx.x * 8 + tid / 16, w, y, n, row);
+    const auto* weights = valid ? reinterpret_cast<const uint4*>(w) + (size_t)row * (K / 8) : nullptr;
+    float acc[Rows] = {};
+    // 64 threads load a full 256-column slice. Store the two float4
+    // halves separately so successive lanes read adjacent vectors.
+    __shared__ float4 tile[Rows][2][2][16];
+    for (int k = 0; k < K; k += 256) {
+        const int i = tid & 63;
+        #pragma unroll
+        for (int m = tid >> 6; m < Rows; m += 2) {
+            const auto* src = reinterpret_cast<const float4*>(x + m * K + k);
+            tile[m][i >> 5][i & 1][(i >> 1) & 15] = src[i];
+        }
+        __syncthreads();
+        if (valid) {
+            #pragma unroll 1
+            for (int j = 0; j < 2; ++j) {
+                const uint4 a = weights[k / 8 + 16 * j + lane];
+                const float2 p = bf16x2_to_f32x2(a.x), q = bf16x2_to_f32x2(a.y);
+                const float2 r = bf16x2_to_f32x2(a.z), s = bf16x2_to_f32x2(a.w);
+                #pragma unroll
+                for (int m = 0; m < Rows; ++m) {
+                    const float4 b = tile[m][j][0][lane], c = tile[m][j][1][lane];
+                    acc[m] = fmaf(p.x, b.x, acc[m]); acc[m] = fmaf(p.y, b.y, acc[m]);
+                    acc[m] = fmaf(q.x, b.z, acc[m]); acc[m] = fmaf(q.y, b.w, acc[m]);
+                    acc[m] = fmaf(r.x, c.x, acc[m]); acc[m] = fmaf(r.y, c.y, acc[m]);
+                    acc[m] = fmaf(s.x, c.z, acc[m]); acc[m] = fmaf(s.y, c.w, acc[m]);
+                }
+            }
+        }
+        if (k + 256 < K) __syncthreads();
+    }
+    store_rows(acc, y, n, row, 1.f);
+}
+
+template<int Rows>
+__global__ void __launch_bounds__(128) verify_q8(InkMultiProj mp,
+                                                 const InkQ8_1_G64* __restrict__ x, int K) {
+    const int tid = threadIdx.x, lane = tid & 15;
+    const uint8_t* w;
+    float* y;
+    int n, row;
+    const bool valid = ink_resolve_multi_proj(mp, blockIdx.x * 8 + tid / 16, w, y, n, row);
+    const float scale = valid ? reinterpret_cast<const float*>(w)[row] : 0.f;
+    const auto* weights = valid ? reinterpret_cast<const uint4*>(w + n * 4) + (size_t)row * (K / 16) : nullptr;
+    const int groups = K / 64;
+    float acc[Rows] = {};
+    // 12 groups = 3 dot products per lane. Two activation rows per CTA load.
+    __shared__ InkQ8_1_G64 tile[Rows][12];
+    for (int g = 0; g < groups; g += 12) {
+        const int i = tid & 63;
+        #pragma unroll
+        for (int m = tid >> 6; m < Rows; m += 2) {
+            if (i < 60) reinterpret_cast<uint4*>(tile[m])[i] =
+                reinterpret_cast<const uint4*>(x + m * groups + g)[i];
+        }
+        __syncthreads();
+        if (valid) {
+            #pragma unroll 1
+            for (int j = 0; j < 3; ++j) {
+                const uint4 a = weights[4 * g + 16 * j + lane];
+                #pragma unroll
+                for (int m = 0; m < Rows; ++m) {
+                    const auto& group = tile[m][4 * j + lane / 4];
+                    const uint4 b = reinterpret_cast<const uint4*>(group.qs)[lane & 3];
+                    int dot = dp4a_i8(a.x, b.x, 0);
+                    dot = dp4a_i8(a.y, b.y, dot);
+                    dot = dp4a_i8(a.z, b.z, dot);
+                    dot = dp4a_i8(a.w, b.w, dot);
+                    acc[m] = fmaf((float)dot, group.d, acc[m]);
+                }
+            }
+        }
+        if (g + 12 < groups) __syncthreads();
+    }
+    store_rows(acc, y, n, row, scale);
+}
+
+inline bool verify_shape(int M, int K) {
+    return M >= 4 && M <= 8 && (K == 2304 || K == 3072);
+}
+
 inline bool tight_tiles() {
     static const bool on = enabled("STRATA_INK_PASCAL_TIGHT_M");
     return on;
@@ -64,6 +169,17 @@ inline bool try_b16(const InkMultiProj& mp, const float* x, int M, int K, bool f
     if (M == 1 && direct && K % 8 == 0) {
         if (fp16) direct_m1<true><<<grid, 128, 0, st>>>(mp, x, K);
         else direct_m1<false><<<grid, 128, 0, st>>>(mp, x, K);
+        return true;
+    }
+    static const bool tiled = enabled("STRATA_INK_PASCAL_VERIFY_B16");
+    if (tiled && !fp16 && verify_shape(M, K)) {
+        switch (M) {
+            case 4: verify_b16<4><<<grid, 128, 0, st>>>(mp, x, K); break;
+            case 5: verify_b16<5><<<grid, 128, 0, st>>>(mp, x, K); break;
+            case 6: verify_b16<6><<<grid, 128, 0, st>>>(mp, x, K); break;
+            case 7: verify_b16<7><<<grid, 128, 0, st>>>(mp, x, K); break;
+            case 8: verify_b16<8><<<grid, 128, 0, st>>>(mp, x, K); break;
+        }
         return true;
     }
     if (!tight_tiles()) return false;
@@ -81,12 +197,24 @@ inline bool try_b16(const InkMultiProj& mp, const float* x, int M, int K, bool f
 inline bool try_q8(const InkMultiProj& mp, const float* x, int M, int K, int grid,
                    InkQ8_1_G64* buf, size_t capacity, cudaStream_t st) {
     static const bool preq = enabled("STRATA_INK_PASCAL_PREQ_M1");
-    if (M == 1 ? !preq : !(tight_tiles() && (M == 2 || M == 3 || M == 5 || M == 6))) return false;
+    static const bool tiled = enabled("STRATA_INK_PASCAL_VERIFY_Q8");
+    const bool verify = tiled && verify_shape(M, K);
+    if (!verify && (M == 1 ? !preq : !(tight_tiles() && (M == 2 || M == 3 || M == 5 || M == 6)))) return false;
     const int blocks = M * (K / 64);
     if (!buf || K <= 0 || K % 64 || (size_t)blocks > capacity) return false;
     // Same 64-value groups and rounding as inline M1. Trade one extra
     // stream-ordered launch for quantizing each group only once.
     k_ink_quant_q8_1<<<(blocks + 7) / 8, 256, 0, st>>>(x, buf, M, K);
+    if (verify) {
+        switch (M) {
+            case 4: verify_q8<4><<<grid, 128, 0, st>>>(mp, buf, K); break;
+            case 5: verify_q8<5><<<grid, 128, 0, st>>>(mp, buf, K); break;
+            case 6: verify_q8<6><<<grid, 128, 0, st>>>(mp, buf, K); break;
+            case 7: verify_q8<7><<<grid, 128, 0, st>>>(mp, buf, K); break;
+            case 8: verify_q8<8><<<grid, 128, 0, st>>>(mp, buf, K); break;
+        }
+        return true;
+    }
     switch (M) {
         case 1: k_ink_gemv_multi_q8row_preq<1><<<grid, 128, 0, st>>>(mp, buf, M, K); break;
         case 2: k_ink_gemv_multi_q8row_preq<2><<<grid, 128, 0, st>>>(mp, buf, M, K); break;
