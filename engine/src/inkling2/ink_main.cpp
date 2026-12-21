@@ -942,6 +942,10 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
     }
     const int kKeep = 16;                      // B = 1 logits kept for the window comparison
     std::vector<std::vector<float>> keep;      // keep[k] = logits after feeding token k of the generated sequence
+    static const bool sc_debug = [] { const char* e = std::getenv("STRATA_SPEC_CHECK_DEBUG"); return e && e[0] == '1'; }();
+    std::vector<std::vector<float>> plain_all;   // STRATA_SPEC_CHECK_DEBUG=1: full plain logits per step (incl. prefill at index 0)
+    std::vector<std::vector<float>> spec_rows;   // per generated spec token (index aligned with b)
+    std::vector<int> spec_meta;                  // per spec token: 100*nd + row (negative row for single-step tokens)
     auto run_plain = [&](std::vector<int32_t>& out, std::vector<uint64_t>* hashes, bool keep_logits) -> bool {
         if (!prefill()) return false;
         int32_t next = argmax_f32(logits.data(), V);
@@ -953,6 +957,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         static const bool neutral_snap = [] { const char* e = std::getenv("STRATA_SPEC_CHECK_SNAP"); return e && e[0] == '1'; }();
         if (neutral_snap) backend->snapshot_slot(0);
         if (hashes && dump_steps) printf("[steps] prefill %016llx top1 %d\n", static_cast<unsigned long long>(fnv_f32(logits.data(), V)), next);
+        if (sc_debug && hashes && plain_all.empty()) plain_all.emplace_back(logits.begin(), logits.begin() + V);
         while (static_cast<int>(out.size()) < n_gen) {
             batch.clear();
             batch.capture_taps = true;
@@ -961,6 +966,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
             if (hashes && dump_steps) printf("[steps] %zu %016llx top1 %d\n", hashes->size(), static_cast<unsigned long long>(fnv_f32(logits.data(), V)), argmax_f32(logits.data(), V));
             if (hashes) hashes->push_back(fnv_f32(logits.data(), V));
             if (keep_logits && static_cast<int>(keep.size()) < kKeep) keep.emplace_back(logits.begin(), logits.begin() + V);
+            if (sc_debug && hashes && static_cast<int>(plain_all.size()) < n_gen) plain_all.emplace_back(logits.begin(), logits.begin() + V);
             next = argmax_f32(logits.data(), V);
             out.push_back(next);
         }
@@ -987,6 +993,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         if (!prefill()) return 1;
         int32_t next = argmax_f32(logits.data(), V);
         b.assign(1, next);
+        if (sc_debug) spec_meta.push_back(-3);
         int pos = P;
         long steps = 0, spec_steps = 0, draft_steps = 0, single_steps = 0, drafted_sum = 0, emitted_sum = 0;
         std::vector<float> lg9(static_cast<size_t>(V) * 9);
@@ -1002,7 +1009,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
                     ++spec_steps;
                     drafted_sum += drafted;
                     emitted_sum += n_emit;
-                    for (int i = 0; i < n_emit && static_cast<int>(b.size()) < n_gen; ++i) b.push_back(emitted[i]);
+                    for (int i = 0; i < n_emit && static_cast<int>(b.size()) < n_gen; ++i) { b.push_back(emitted[i]); if (sc_debug) spec_meta.push_back(-2); }
                     next = emitted[n_emit - 1];
                     pos += n_emit;
                     continue;
@@ -1021,6 +1028,10 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
                     for (int i = 0; i <= nd; ++i) {
                         const int32_t tok = argmax_f32(lg9.data() + static_cast<size_t>(i) * V, V);
                         b.push_back(tok);
+                        if (sc_debug) {
+                            spec_rows.emplace_back(lg9.data() + static_cast<size_t>(i) * V, lg9.data() + static_cast<size_t>(i) * V + V);
+                            spec_meta.push_back(1000 * nd + i);
+                        }
                         ++accepted;
                         next = tok;
                         if (i < nd && tok == draft_ids[i]) continue;
@@ -1039,6 +1050,10 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
             if (!backend->forward_batch(batch, logits.data(), nullptr, err)) { fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
             next = argmax_f32(logits.data(), V);
             b.push_back(next);
+            if (sc_debug) {
+                spec_rows.emplace_back(logits.begin(), logits.begin() + V);
+                spec_meta.push_back(-1);
+            }
             ++single_steps;
         }
         b.resize(std::min<size_t>(b.size(), static_cast<size_t>(n_gen)));
@@ -1048,6 +1063,39 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         printf("[spec-check] speculative vs plain over %zu tokens: %s", b.size(), same ? "identical" : "DIFFER");
         if (!same) printf(" (first difference at generated token %zu: plain %d, speculative %d)", first,
                           first < a1.size() ? a1[first] : -1, first < b.size() ? b[first] : -1);
+        if (!same && sc_debug && first > 0 && first < a1.size() && first < b.size()) {
+            // token `first` is produced by the logits of step first-1 in each path
+            const size_t step = first - 1;
+            const int meta = first < spec_meta.size() ? spec_meta[first] : -99;
+            printf("\n[spec-check-debug] diverging token %zu: spec meta %d (nd=meta/1000, row=meta%%1000; -1 single, -2 fused)\n", first, meta);
+            auto top10 = [](const float* lg, int V2) {
+                std::vector<std::pair<float,int>> v(V2);
+                for (int t = 0; t < V2; ++t) v[t] = {lg[t], t};
+                std::partial_sort(v.begin(), v.begin() + 10, v.end(), [](const std::pair<float,int>& x, const std::pair<float,int>& y) { return x.first > y.first; });
+                return std::vector<std::pair<float,int>>(v.begin(), v.begin() + 10);
+            };
+            const bool have_plain = step < plain_all.size();
+            const bool have_spec = step < spec_rows.size();
+            if (have_plain) {
+                printf("[spec-check-debug] plain top10 at step %zu:", step);
+                for (auto& pr : top10(plain_all[step].data(), V)) printf(" %d=%.4f", pr.second, pr.first);
+                printf("\n");
+            }
+            if (have_spec) {
+                printf("[spec-check-debug] spec  top10 at step %zu:", step);
+                for (auto& pr : top10(spec_rows[step].data(), V)) printf(" %d=%.4f", pr.second, pr.first);
+                printf("\n");
+            }
+            const int tp = a1[first], ts = b[first];
+            if (have_plain && have_spec) {
+                double maxd = 0;
+                for (int t = 0; t < V; ++t) { const double d = std::fabs((double)plain_all[step][t] - (double)spec_rows[step][t]); if (d > maxd) maxd = d; }
+                printf("[spec-check-debug] logits of diverging ids: plain-side[%d]=%.4f spec-side[%d]=%.4f | plain-side[%d]=%.4f spec-side[%d]=%.4f | max_abs_diff=%.5f\n",
+                       tp, plain_all[step][tp], tp, spec_rows[step][tp], ts, plain_all[step][ts], ts, spec_rows[step][ts], maxd);
+            } else {
+                printf("[spec-check-debug] logits rows missing (plain %d, spec %d)\n", (int)have_plain, (int)have_spec);
+            }
+        }
         {
             uint64_t fb = 1469598103934665603ull;
             for (int32_t t : b) { fb ^= static_cast<uint64_t>(static_cast<uint32_t>(t)); fb *= 1099511628211ull; }
