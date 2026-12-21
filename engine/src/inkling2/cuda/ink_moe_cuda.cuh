@@ -1855,7 +1855,26 @@ __device__ __forceinline__ void sk_paired2_dot_1152(
 }
 
 // Fast inline __half2 weight decode (8 registers = 16 weights) + 2-accumulator LDS.128 dot across ALL n_e tokens!
+// E2M1 magnitudes are exact half values with a zero low byte. Select
+// their high bytes in registers, then restore both signs (including -0).
+__device__ __forceinline__ __half2 ink_pascal_sf4_pair(uint32_t b) {
+    const unsigned sel = ((b & 7u) << 4) | ((b & 0x70u) << 8);
+    const unsigned signs = ((b & 8u) << 12) | ((b & 0x80u) << 24);
+    const unsigned bits = __byte_perm(0x3e3c3800u, 0x46444240u, sel) | signs;
+    return __halves2half2(__ushort_as_half((unsigned short)bits),
+                          __ushort_as_half((unsigned short)(bits >> 16)));
+}
+
+template<bool Packed = false>
 __device__ __forceinline__ void sf4_decode16_h2(uint32_t w0, uint32_t w1, __half2 (&w)[8]) {
+    if constexpr (Packed) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            w[j] = ink_pascal_sf4_pair(w0 >> (8 * j));
+            w[j + 4] = ink_pascal_sf4_pair(w1 >> (8 * j));
+        }
+        return;
+    }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
     auto c2 = [](uint8_t b) -> __half2 {
         __half2_raw r = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)b, __NV_E2M1);
@@ -1929,7 +1948,7 @@ __device__ __forceinline__ float dot16_h2_2acc(const __half2 (&w)[8], const __ha
 // ---- Ultra-Lean 128B-Coalesced uint4 High-Occupancy SF4/MX8 Gate+Up+SITU Kernel ----
 // Grid: (1152 / 16 = 72, max_active), Block: 128 (16 features/CTA, 8 lanes/feature -> 576 CTAs at M=1 = 3.4 full waves on 170 SMs!)
 // Uses 1-instruction hardware e4m3x2_to_f32x2 (zero branches!) + hoisted w_outer + dedicated n_e==1 fast path!
-template <int MAX_M, bool PRE = false>
+template <int MAX_M, bool PRE = false, bool Packed = false>
 __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
     const uint8_t* __restrict__ sec4_base,
     const InkExpertDev* __restrict__ experts,
@@ -1994,12 +2013,12 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                         const float2 su = e4m3x2_to_f32x2(us2[i]);
                         __half2 gw[8], uw[8];
                         const __half2* xh0 = s_x[0] + i * 16;
-                        sf4_decode16_h2(gv.x, gv.y, gw);
-                        sf4_decode16_h2(uv.x, uv.y, uw);
+                        sf4_decode16_h2<Packed>(gv.x, gv.y, gw);
+                        sf4_decode16_h2<Packed>(uv.x, uv.y, uw);
                         ag0 = fmaf(dot16_h2_2acc(gw, xh0), sg.x, ag0);
                         au0 = fmaf(dot16_h2_2acc(uw, xh0), su.x, au0);
-                        sf4_decode16_h2(gv.z, gv.w, gw);
-                        sf4_decode16_h2(uv.z, uv.w, uw);
+                        sf4_decode16_h2<Packed>(gv.z, gv.w, gw);
+                        sf4_decode16_h2<Packed>(uv.z, uv.w, uw);
                         ag0 = fmaf(dot16_h2_2acc(gw, xh0 + 8), sg.y, ag0);
                         au0 = fmaf(dot16_h2_2acc(uw, xh0 + 8), su.y, au0);
                     }
@@ -2010,12 +2029,12 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                     const float2 su = e4m3x2_to_f32x2(us2[i]);
                     __half2 gw[8], uw[8];
                     const __half2* xh0 = s_x[0] + i * 16;
-                    sf4_decode16_h2(gv.x, gv.y, gw);
-                    sf4_decode16_h2(uv.x, uv.y, uw);
+                    sf4_decode16_h2<Packed>(gv.x, gv.y, gw);
+                    sf4_decode16_h2<Packed>(uv.x, uv.y, uw);
                     ag0 = fmaf(dot16_h2_2acc(gw, xh0), sg.x, ag0);
                     au0 = fmaf(dot16_h2_2acc(uw, xh0), su.x, au0);
-                    sf4_decode16_h2(gv.z, gv.w, gw);
-                    sf4_decode16_h2(uv.z, uv.w, uw);
+                    sf4_decode16_h2<Packed>(gv.z, gv.w, gw);
+                    sf4_decode16_h2<Packed>(uv.z, uv.w, uw);
                     ag0 = fmaf(dot16_h2_2acc(gw, xh0 + 8), sg.y, ag0);
                     au0 = fmaf(dot16_h2_2acc(uw, xh0 + 8), su.y, au0);
                 }
@@ -2065,8 +2084,8 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                     const float2 sg = e4m3x2_to_f32x2(gs2[i]);
                     const float2 su = e4m3x2_to_f32x2(us2[i]);
                     __half2 gw[8], uw[8];
-                    sf4_decode16_h2(gv.x, gv.y, gw);
-                    sf4_decode16_h2(uv.x, uv.y, uw);
+                    sf4_decode16_h2<Packed>(gv.x, gv.y, gw);
+                    sf4_decode16_h2<Packed>(uv.x, uv.y, uw);
 #pragma unroll
                     for (int m = 0; m < MAX_M; ++m) {
                         if (m < n_e) {
@@ -2075,8 +2094,8 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                             au[m] = fmaf(dot16_h2_2acc(uw, xh), su.x, au[m]);
                         }
                     }
-                    sf4_decode16_h2(gv.z, gv.w, gw);
-                    sf4_decode16_h2(uv.z, uv.w, uw);
+                    sf4_decode16_h2<Packed>(gv.z, gv.w, gw);
+                    sf4_decode16_h2<Packed>(uv.z, uv.w, uw);
 #pragma unroll
                     for (int m = 0; m < MAX_M; ++m) {
                         if (m < n_e) {
@@ -2132,7 +2151,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
 
 // ---- Ultra-Lean 128B-Coalesced uint4 High-Occupancy SF4/MX8 Down Projection Kernel ----
 // Grid: (1152 / 16 = 72, max_active), Block: 128 (16 row-pairs/CTA -> 32 outputs/CTA, 576 CTAs at M=1 = 3.4 waves on 170 SMs!)
-template <int MAX_M, bool PRE = false>
+template <int MAX_M, bool PRE = false, bool Packed = false>
 __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
     const uint8_t* __restrict__ sec4_base,
     const InkExpertDev* __restrict__ experts,
@@ -2199,12 +2218,12 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
                             const float2 sc1 = e4m3x2_to_f32x2(s1[i]);
                             __half2 w0[8], w1[8];
                             const __half2* hh = s_h[0] + i * 16;
-                            sf4_decode16_h2(v0.x, v0.y, w0);
-                            sf4_decode16_h2(v1.x, v1.y, w1);
+                            sf4_decode16_h2<Packed>(v0.x, v0.y, w0);
+                            sf4_decode16_h2<Packed>(v1.x, v1.y, w1);
                             y0 = fmaf(dot16_h2_2acc(w0, hh), sc0.x, y0);
                             y1 = fmaf(dot16_h2_2acc(w1, hh), sc1.x, y1);
-                            sf4_decode16_h2(v0.z, v0.w, w0);
-                            sf4_decode16_h2(v1.z, v1.w, w1);
+                            sf4_decode16_h2<Packed>(v0.z, v0.w, w0);
+                            sf4_decode16_h2<Packed>(v1.z, v1.w, w1);
                             y0 = fmaf(dot16_h2_2acc(w0, hh + 8), sc0.y, y0);
                             y1 = fmaf(dot16_h2_2acc(w1, hh + 8), sc1.y, y1);
                         }
@@ -2216,12 +2235,12 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
                     const float2 sc1 = e4m3x2_to_f32x2(s1[i]);
                     __half2 w0[8], w1[8];
                     const __half2* hh = s_h[0] + i * 16;
-                    sf4_decode16_h2(v0.x, v0.y, w0);
-                    sf4_decode16_h2(v1.x, v1.y, w1);
+                    sf4_decode16_h2<Packed>(v0.x, v0.y, w0);
+                    sf4_decode16_h2<Packed>(v1.x, v1.y, w1);
                     y0 = fmaf(dot16_h2_2acc(w0, hh), sc0.x, y0);
                     y1 = fmaf(dot16_h2_2acc(w1, hh), sc1.x, y1);
-                    sf4_decode16_h2(v0.z, v0.w, w0);
-                    sf4_decode16_h2(v1.z, v1.w, w1);
+                    sf4_decode16_h2<Packed>(v0.z, v0.w, w0);
+                    sf4_decode16_h2<Packed>(v1.z, v1.w, w1);
                     y0 = fmaf(dot16_h2_2acc(w0, hh + 8), sc0.y, y0);
                     y1 = fmaf(dot16_h2_2acc(w1, hh + 8), sc1.y, y1);
                 }
@@ -2276,8 +2295,8 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
                     const float2 sc0 = e4m3x2_to_f32x2(s0[i]);
                     const float2 sc1 = e4m3x2_to_f32x2(s1[i]);
                     __half2 w0[8], w1[8];
-                    sf4_decode16_h2(v0.x, v0.y, w0);
-                    sf4_decode16_h2(v1.x, v1.y, w1);
+                    sf4_decode16_h2<Packed>(v0.x, v0.y, w0);
+                    sf4_decode16_h2<Packed>(v1.x, v1.y, w1);
 #pragma unroll
                     for (int m = 0; m < MAX_M; ++m) {
                         if (m < n_e) {
@@ -2286,8 +2305,8 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
                             a1[m] = fmaf(dot16_h2_2acc(w1, hh), sc1.x, a1[m]);
                         }
                     }
-                    sf4_decode16_h2(v0.z, v0.w, w0);
-                    sf4_decode16_h2(v1.z, v1.w, w1);
+                    sf4_decode16_h2<Packed>(v0.z, v0.w, w0);
+                    sf4_decode16_h2<Packed>(v1.z, v1.w, w1);
 #pragma unroll
                     for (int m = 0; m < MAX_M; ++m) {
                         if (m < n_e) {
@@ -4573,6 +4592,38 @@ inline void launch_ink_moe_dispatch_only(
             const bool pre = pascal_dec_env && ink_is_sm61_62();
 #else
             constexpr bool pre = false;
+#endif
+#if defined(STRATA_INK_PASCAL_FP32)
+            // Independent switches for small batches and larger prompt chunks.
+            static const auto one = [](const char* key) {
+                const char* e = std::getenv(key);
+                return e && e[0] == '1' && !e[1];
+            };
+            static const bool sf4_small = one("STRATA_INK_PASCAL_VERIFY_SF4");
+            static const bool sf4_large = one("STRATA_INK_PASCAL_PREFILL_SF4");
+            static const bool pairs = one("STRATA_INK_PASCAL_VERIFY_PAIRS");
+            const bool small = M >= 2 && M <= 8;
+            const bool pack = info.has_sf4 && ((small && sf4_small) || (M >= 24 && sf4_large));
+            if ((pack || (small && pairs)) && ink_is_sm61_62()) {
+                // Keep one live tile per expert. The kernels iterate until
+                // all assigned tokens have been consumed, including tails.
+                if (small && pairs && pack) {
+                    k_ink_moe_gu_sf4_mx8<2, false, true><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
+                    ink_moe_mark(2);
+                    k_ink_moe_dn_sf4_mx8<2, false, true><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
+                    ink_moe_mark(3);
+                } else if (small && pairs) {
+                    k_ink_moe_gu_sf4_mx8<2><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
+                    ink_moe_mark(2);
+                    k_ink_moe_dn_sf4_mx8<2><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
+                    ink_moe_mark(3);
+                } else {
+                    k_ink_moe_gu_sf4_mx8<4, false, true><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
+                    ink_moe_mark(2);
+                    k_ink_moe_dn_sf4_mx8<4, false, true><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
+                    ink_moe_mark(3);
+                }
+            } else
 #endif
             if (M == 1) {
                 if (pre) k_ink_moe_gu_sf4_mx8<1, true><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);

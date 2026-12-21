@@ -2405,7 +2405,19 @@ struct InkDSpark {
     // Cost of one more verify row, in plain steps, at context position apos: 0 where the K/V is in VRAM (a 24 GB card or more), else about 2.2e-5 per context token
     // (RTX 5060 Ti: 32K -> 0.7, 128K -> 1.3 measured). A step at or above 0.5 (about 25K tokens) is a plain step.
     double df2_ctx_cost(int apos) const {
-        return (df2 && df2->host_codebooks) ? std::min(3.0, 2.2e-5 * (double)std::max(0, apos - 2048)) : 0.0;
+        if (!df2 || !df2->host_codebooks) return 0.0;
+        const double cost = std::min(3.0, 2.2e-5 * (double)std::max(0, apos - 2048));
+#if defined(STRATA_INK_PASCAL_FP32)
+        // Mapped selector tables alone do not imply host KV. Probe the
+        // native confidence policy up to 32K without moving the codebooks.
+        static const bool probe = [] {
+            const char* e = std::getenv("STRATA_INK_PASCAL_DF2_LONG");
+            return e && e[0] == '1' && !e[1];
+        }();
+        if (probe && m.sm_cc == 61 && !m.ls_active && !m.n_host_experts && apos < 32768)
+            return std::min(cost, 0.1);
+#endif
+        return cost;
     }
     bool df2_plain_ctx(int apos) const { return df2_ctx_cost(apos) >= 0.5; }
 
