@@ -76,3 +76,14 @@ QKV + DFLASH2_FORCE + VERIFY_SF4 + PREFILL_SF4 + ATTN_AUTO + LONG_ATTN (+DF2_LON
 Excluded: PAIRS, KV_ROWS, COST_ADAPT v1/v2, WINDOW, ONE_EXP, DIRECT_TAPS (neutral),
 MX8_F32 (neutral), B16 (weak), codebook=vram (neutral-negative).
 Best measured: 4K 70-71, 16K ~58-60, 22K ~42, 30K 48.1.
+
+## 30K greedy investigation (iso30k)
+
+spec-check at 30K never passes strict token identity with ANY config, stock included.
+Root cause: FP reduction nondeterminism (plain B=1 twice differs bitwise at every step on
+all contexts) meets knife-edge top-2 margins at long context (0.03 logits at the diverging
+step). One flipped token diverges the rest of the trajectory. Not an algorithmic speculation
+bug: verify-vs-plain margins at divergence are small, and plain-vs-plain tokens themselves
+differ at 30K. At 16K/22K margins are large enough that tokens never flip (256/256 pass).
+Open question: why plain-vs-plain is bitwise unstable in-process at all (elastic KV growth
+changing reduction order between passes is a candidate).
