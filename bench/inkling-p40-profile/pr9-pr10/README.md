@@ -55,3 +55,24 @@ Decode tok/s. Telemetry per run in raw/, summary in runs.csv.
 Key facts: all runs at 89-90C with SM clocks within 1% (no thermal skew between arms,
 but absolute drift across long sequences). COST_ADAPT v1 reliably harmful.
 Self-checks of new kernels passed. COST_ADAPT v1 at 22K chose M4 in 85/162 cycles.
+
+## ABBA verdicts (ink10b, strict interleaved pairs, 22K)
+
+| arm | control | arm | delta |
+|---|---|---|---|
+| ATTN_AUTO+LA | 40.8/40.6/40.2/41.1 | 42.5/41.7/42.6/42.3 | +4.1% all 4 pairs |
+| AUTO+LA+ONE_EXP | 41.2/41.1 | 41.0/41.0 | zero; ONE_EXP slightly harmful vs AUTO+LA alone |
+
+## v2 isolation (ink10c)
+
+| ctx | without v2 | with v2 | verdict |
+|---|---|---|---|
+| 30K | 48.1/48.2 | 47.1/46.9 | v2 harmful everywhere |
+| 22K | 41.0/40.7 | 40.6/41.6 | noise |
+
+## Final recommended config (P40)
+
+QKV + DFLASH2_FORCE + VERIFY_SF4 + PREFILL_SF4 + ATTN_AUTO + LONG_ATTN (+DF2_LONG for 30K).
+Excluded: PAIRS, KV_ROWS, COST_ADAPT v1/v2, WINDOW, ONE_EXP, DIRECT_TAPS (neutral),
+MX8_F32 (neutral), B16 (weak), codebook=vram (neutral-negative).
+Best measured: 4K 70-71, 16K ~58-60, 22K ~42, 30K 48.1.
