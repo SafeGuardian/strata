@@ -507,6 +507,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa(
 constexpr int kInkAttnSplits = 8;
 constexpr int kInkAttnMaxSplits = 32;
 
+template<bool RowsFirst = false>
 __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk(
     const float* __restrict__ q,          // [M, 24, 128]
     const float* __restrict__ rel_table,  // [M, 24, 1025]
@@ -526,9 +527,10 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk(
     int M,
     int n_splits = kInkAttnSplits) {
     INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
-    const int kh = blockIdx.x;  // 0..7
-    const int sp = blockIdx.y;  // 0..n_splits-1
-    const int m  = blockIdx.z;  // 0..M-1
+    // Group queries for the same KV head and split on adjacent blocks.
+    const int kh = RowsFirst ? blockIdx.y : blockIdx.x;
+    const int sp = RowsFirst ? blockIdx.z : blockIdx.y;
+    const int m  = RowsFirst ? blockIdx.x : blockIdx.z;
     if (kh >= kInkKVHeads || sp >= n_splits || m >= M) return;
 
     const int tid  = threadIdx.x;

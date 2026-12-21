@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 namespace strata::ink {
 
@@ -1865,6 +1866,45 @@ __device__ __forceinline__ __half2 ink_pascal_sf4_pair(uint32_t b) {
                           __ushort_as_half((unsigned short)(bits >> 16)));
 }
 
+// Pascal: unpack four E2M1 nibbles per PRMT. Bits 31 and 30 are
+// exactly nibble bits 3 and 2. Bits 29..22 come from the lookup below.
+// The other 22 bits are zero, including for negative zero.
+__device__ __forceinline__ void ink_sf4_four(uint32_t n, float2& a, float2& b) {
+    const unsigned lut = __byte_perm(0xfffefc00u, 0x03020100u, n & 0x7777u);
+    a.x = __uint_as_float(((n & 12u) << 28) | ((lut & 255u) << 22));
+    a.y = __uint_as_float(((n & 192u) << 24) | (((lut >> 8) & 255u) << 22));
+    b.x = __uint_as_float(((n & 3072u) << 20) | (((lut >> 16) & 255u) << 22));
+    b.y = __uint_as_float(((n & 49152u) << 16) | ((lut >> 24) << 22));
+}
+
+template<bool Packed>
+__device__ __forceinline__ void sf4_decode16_h2(uint32_t a, uint32_t b, float2 (&w)[8]) {
+    ink_sf4_four(a, w[0], w[1]);
+    ink_sf4_four(a >> 16, w[2], w[3]);
+    ink_sf4_four(b, w[4], w[5]);
+    ink_sf4_four(b >> 16, w[6], w[7]);
+}
+
+// Every finite E4M3 value is representable in half. Keep the existing
+// byte decoder's subnormal and reserved-code handling, omit the round trip.
+__device__ __forceinline__ void mx8_decode16_h2(const uint4& v, float2 (&w)[8]) {
+    w[0] = e4m3x2_to_f32x2(uint16_t(v.x)); w[1] = e4m3x2_to_f32x2(uint16_t(v.x >> 16));
+    w[2] = e4m3x2_to_f32x2(uint16_t(v.y)); w[3] = e4m3x2_to_f32x2(uint16_t(v.y >> 16));
+    w[4] = e4m3x2_to_f32x2(uint16_t(v.z)); w[5] = e4m3x2_to_f32x2(uint16_t(v.z >> 16));
+    w[6] = e4m3x2_to_f32x2(uint16_t(v.w)); w[7] = e4m3x2_to_f32x2(uint16_t(v.w >> 16));
+}
+
+__device__ __forceinline__ float dot16_h2_2acc(const float2 (&w)[8], const __half2* x) {
+    float a = 0.f, b = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 lo = __half22float2(x[j]), hi = __half22float2(x[j + 4]);
+        a = fmaf(w[j].x, lo.x, fmaf(w[j + 4].x, hi.x, a));
+        b = fmaf(w[j].y, lo.y, fmaf(w[j + 4].y, hi.y, b));
+    }
+    return a + b;
+}
+
 template<bool Packed = false>
 __device__ __forceinline__ void sf4_decode16_h2(uint32_t w0, uint32_t w1, __half2 (&w)[8]) {
     if constexpr (Packed) {
@@ -1948,7 +1988,7 @@ __device__ __forceinline__ float dot16_h2_2acc(const __half2 (&w)[8], const __ha
 // ---- Ultra-Lean 128B-Coalesced uint4 High-Occupancy SF4/MX8 Gate+Up+SITU Kernel ----
 // Grid: (1152 / 16 = 72, max_active), Block: 128 (16 features/CTA, 8 lanes/feature -> 576 CTAs at M=1 = 3.4 full waves on 170 SMs!)
 // Uses 1-instruction hardware e4m3x2_to_f32x2 (zero branches!) + hoisted w_outer + dedicated n_e==1 fast path!
-template <int MAX_M, bool PRE = false, bool Packed = false>
+template <int MAX_M, bool PRE = false, bool Packed = false, bool DirectSF = false, bool DirectMX = false>
 __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
     const uint8_t* __restrict__ sec4_base,
     const InkExpertDev* __restrict__ experts,
@@ -2011,7 +2051,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                         const uint4 gv = gp16[i], uv = up16[i];
                         const float2 sg = e4m3x2_to_f32x2(gs2[i]);
                         const float2 su = e4m3x2_to_f32x2(us2[i]);
-                        __half2 gw[8], uw[8];
+                        std::conditional_t<DirectSF, float2, __half2> gw[8], uw[8];
                         const __half2* xh0 = s_x[0] + i * 16;
                         sf4_decode16_h2<Packed>(gv.x, gv.y, gw);
                         sf4_decode16_h2<Packed>(uv.x, uv.y, uw);
@@ -2027,7 +2067,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                     const uint4 gv = gp16[i], uv = up16[i];
                     const float2 sg = e4m3x2_to_f32x2(gs2[i]);
                     const float2 su = e4m3x2_to_f32x2(us2[i]);
-                    __half2 gw[8], uw[8];
+                    std::conditional_t<DirectSF, float2, __half2> gw[8], uw[8];
                     const __half2* xh0 = s_x[0] + i * 16;
                     sf4_decode16_h2<Packed>(gv.x, gv.y, gw);
                     sf4_decode16_h2<Packed>(uv.x, uv.y, uw);
@@ -2052,7 +2092,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                 for (int i = lg; i < 144; i += 8) {
                     const float sg = ue8m0_to_f32(gs[i >> 1]);
                     const float su = ue8m0_to_f32(us[i >> 1]);
-                    __half2 gw[8], uw[8];
+                    std::conditional_t<DirectMX, float2, __half2> gw[8], uw[8];
                     mx8_decode16_h2(gp16[i], gw);
                     mx8_decode16_h2(up16[i], uw);
                     const __half2* xh = s_x[0] + i * 8;
@@ -2083,7 +2123,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                     const uint4 gv = gp16[i], uv = up16[i];
                     const float2 sg = e4m3x2_to_f32x2(gs2[i]);
                     const float2 su = e4m3x2_to_f32x2(us2[i]);
-                    __half2 gw[8], uw[8];
+                    std::conditional_t<DirectSF, float2, __half2> gw[8], uw[8];
                     sf4_decode16_h2<Packed>(gv.x, gv.y, gw);
                     sf4_decode16_h2<Packed>(uv.x, uv.y, uw);
 #pragma unroll
@@ -2119,7 +2159,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                 for (int i = lg; i < 144; i += 8) {
                     const float sg = ue8m0_to_f32(gs[i >> 1]);
                     const float su = ue8m0_to_f32(us[i >> 1]);
-                    __half2 gw[8], uw[8];
+                    std::conditional_t<DirectMX, float2, __half2> gw[8], uw[8];
                     mx8_decode16_h2(gp16[i], gw);
                     mx8_decode16_h2(up16[i], uw);
 #pragma unroll
@@ -2151,7 +2191,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
 
 // ---- Ultra-Lean 128B-Coalesced uint4 High-Occupancy SF4/MX8 Down Projection Kernel ----
 // Grid: (1152 / 16 = 72, max_active), Block: 128 (16 row-pairs/CTA -> 32 outputs/CTA, 576 CTAs at M=1 = 3.4 waves on 170 SMs!)
-template <int MAX_M, bool PRE = false, bool Packed = false>
+template <int MAX_M, bool PRE = false, bool Packed = false, bool DirectSF = false, bool DirectMX = false>
 __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
     const uint8_t* __restrict__ sec4_base,
     const InkExpertDev* __restrict__ experts,
@@ -2216,7 +2256,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
                             const uint4 v0 = p0[i], v1 = p1[i];
                             const float2 sc0 = e4m3x2_to_f32x2(s0[i]);
                             const float2 sc1 = e4m3x2_to_f32x2(s1[i]);
-                            __half2 w0[8], w1[8];
+                            std::conditional_t<DirectSF, float2, __half2> w0[8], w1[8];
                             const __half2* hh = s_h[0] + i * 16;
                             sf4_decode16_h2<Packed>(v0.x, v0.y, w0);
                             sf4_decode16_h2<Packed>(v1.x, v1.y, w1);
@@ -2233,7 +2273,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
                     const uint4 v0 = p0[i], v1 = p1[i];
                     const float2 sc0 = e4m3x2_to_f32x2(s0[i]);
                     const float2 sc1 = e4m3x2_to_f32x2(s1[i]);
-                    __half2 w0[8], w1[8];
+                    std::conditional_t<DirectSF, float2, __half2> w0[8], w1[8];
                     const __half2* hh = s_h[0] + i * 16;
                     sf4_decode16_h2<Packed>(v0.x, v0.y, w0);
                     sf4_decode16_h2<Packed>(v1.x, v1.y, w1);
@@ -2258,7 +2298,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
                 for (int i = lg; i < 72; i += 8) {
                     const float sc0 = ue8m0_to_f32(s0[i >> 1]);
                     const float sc1 = ue8m0_to_f32(s1[i >> 1]);
-                    __half2 w0[8], w1[8];
+                    std::conditional_t<DirectMX, float2, __half2> w0[8], w1[8];
                     mx8_decode16_h2(p0[i], w0);
                     mx8_decode16_h2(p1[i], w1);
                     const __half2* hh = s_h[0] + i * 8;
@@ -2294,7 +2334,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
                     const uint4 v0 = p0[i], v1 = p1[i];
                     const float2 sc0 = e4m3x2_to_f32x2(s0[i]);
                     const float2 sc1 = e4m3x2_to_f32x2(s1[i]);
-                    __half2 w0[8], w1[8];
+                    std::conditional_t<DirectSF, float2, __half2> w0[8], w1[8];
                     sf4_decode16_h2<Packed>(v0.x, v0.y, w0);
                     sf4_decode16_h2<Packed>(v1.x, v1.y, w1);
 #pragma unroll
@@ -2330,7 +2370,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_sf4_mx8(
                 for (int i = lg; i < 72; i += 8) {
                     const float sc0 = ue8m0_to_f32(s0[i >> 1]);
                     const float sc1 = ue8m0_to_f32(s1[i >> 1]);
-                    __half2 w0[8], w1[8];
+                    std::conditional_t<DirectMX, float2, __half2> w0[8], w1[8];
                     mx8_decode16_h2(p0[i], w0);
                     mx8_decode16_h2(p1[i], w1);
 #pragma unroll
@@ -4458,6 +4498,20 @@ inline void launch_ink_moe_router(
 }
 
 // Shared GPU expert execution helper (bins tier<=1 experts in `experts` and writes weighted outputs to ws.y_pair)
+#if defined(STRATA_INK_PASCAL_FP32)
+// The selected format changes only weight decoding, never the router or the reduction.
+template<int Rows, bool Packed, bool DirectSF, bool DirectMX>
+inline void launch_pascal_expert_pair(dim3 grid, cudaStream_t st, const uint8_t* base,
+                                       const InkExpertDev* experts, InkMoeWorkspace& ws, const float* x) {
+    k_ink_moe_gu_sf4_mx8<Rows, false, Packed, DirectSF, DirectMX><<<grid, 128, 0, st>>>(
+        base, experts, ws.tb, x, ws.h_f32);
+    ink_moe_mark(2);
+    k_ink_moe_dn_sf4_mx8<Rows, false, Packed, DirectSF, DirectMX><<<grid, 128, 0, st>>>(
+        base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
+    ink_moe_mark(3);
+}
+#endif
+
 inline void launch_ink_moe_dispatch_only(
     cudaStream_t st,
     const uint8_t* sec4_base,
@@ -4604,7 +4658,22 @@ inline void launch_ink_moe_dispatch_only(
             static const bool pairs = one("STRATA_INK_PASCAL_VERIFY_PAIRS");
             const bool small = M >= 2 && M <= 8;
             const bool pack = info.has_sf4 && ((small && sf4_small) || (M >= 24 && sf4_large));
-            if ((pack || (small && pairs)) && ink_is_sm61_62()) {
+            static const bool plain_sf4 = one("STRATA_INK_PASCAL_M1_SF4");
+            static const bool direct_sf = one("STRATA_INK_PASCAL_VERIFY_SF4_F32");
+            static const bool direct_mx = one("STRATA_INK_PASCAL_VERIFY_MX8_F32");
+            static const bool prompt_sf = one("STRATA_INK_PASCAL_PREFILL_SF4_F32");
+            const bool sf = info.has_sf4 && ((small && direct_sf) || (M >= 24 && prompt_sf));
+            const bool mx = info.has_mx8 && small && direct_mx;
+            // Direct kernels use four rows and take priority over VERIFY_PAIRS.
+            // Leave all S_K dispatch below intact for mixed-format layers.
+            if ((sf || mx) && ink_is_sm61_62()) {
+                if (sf && mx)   launch_pascal_expert_pair<4, false, true, true>(g16, st, sec4_base, experts, ws, x_f32);
+                else if (sf)   launch_pascal_expert_pair<4, false, true, false>(g16, st, sec4_base, experts, ws, x_f32);
+                else if (pack) launch_pascal_expert_pair<4, true, false, true>(g16, st, sec4_base, experts, ws, x_f32);
+                else           launch_pascal_expert_pair<4, false, false, true>(g16, st, sec4_base, experts, ws, x_f32);
+            } else if (M == 1 && plain_sf4 && info.has_sf4 && !pre && ink_is_sm61_62()) {
+                launch_pascal_expert_pair<1, true, false, false>(g16, st, sec4_base, experts, ws, x_f32);
+            } else if ((pack || (small && pairs)) && ink_is_sm61_62()) {
                 // Keep one live tile per expert. The kernels iterate until
                 // all assigned tokens have been consumed, including tails.
                 if (small && pairs && pack) {

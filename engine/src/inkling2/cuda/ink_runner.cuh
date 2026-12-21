@@ -5999,13 +5999,24 @@ struct InkCudaRunner {
                 } else {
                     // opt-in (STRATA_INK_VERIFY_SHARED_KV, off by default; LCTX, f-lctx 1cb531beb): a global-visit verify step reads each KV cell once for a group of rows; bit-identical partials
                     if (!(mode == 2 && ink_launch_splitk_shared(st, d_q, d_rel_table, d_sinks, kv_desc[visit], slot0, d_pos, d_k, d_v,
-                                                                d_tree_anc, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp)))
-                    k_ink_flash_gqa_splitk<<<gsp, 128, 0, st>>>(
-                        d_q, d_rel_table, d_sinks,
-                        kv_desc[visit], (mode == 1) ? d_slots : nullptr, slot0, d_pos,
-                        (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
-                        (mode == 2) ? d_tree_anc : nullptr, (mode == 2) ? d_tree_dep : nullptr,
-                        p0_val, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
+                                                                d_tree_anc, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp))) {
+                    static const bool rows_first = [] {
+                        const char* e = std::getenv("STRATA_INK_PASCAL_KV_ROWS");
+                        return e && e[0] == '1' && !e[1];
+                    }();
+                    if (rows_first && m.sm_cc == 61 && !m.ls_active && mode == 2 && M >= 2 && M <= 8) {
+                        k_ink_flash_gqa_splitk<true><<<dim3(M, kInkKVHeads, n_sp), 128, 0, st>>>(
+                            d_q, d_rel_table, d_sinks, kv_desc[visit], nullptr, slot0, d_pos,
+                            d_k, d_v, d_tree_anc, d_tree_dep, p0_val, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
+                    } else {
+                        k_ink_flash_gqa_splitk<<<gsp, 128, 0, st>>>(
+                            d_q, d_rel_table, d_sinks,
+                            kv_desc[visit], (mode == 1) ? d_slots : nullptr, slot0, d_pos,
+                            (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
+                            (mode == 2) ? d_tree_anc : nullptr, (mode == 2) ? d_tree_dep : nullptr,
+                            p0_val, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
+                    }
+                }
                 }
                 if (tc_done) {
                     tcattn::merge(st, d_attn_pm, d_attn_pl, d_attn_po, d_gate_attn, d_attn_out, want_wo_h2 ? reinterpret_cast<__half2*>(d_x_bf16) : nullptr,
