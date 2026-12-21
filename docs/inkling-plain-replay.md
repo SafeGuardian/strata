@@ -56,3 +56,37 @@ paths such as singleton tails. If both orders still drift internally,
 ordering alone cannot explain it. If both become identical, the extra
 launch may also have changed timing. Check synchronization separately.
 Compare intermediate activations by original pair ID, never by bin offset.
+
+## S_K down arithmetic isolation (Pascal)
+
+STRATA_INK_SK_DN_EXACT=1 enables only the S_K down per-token routine
+adapted from Norhiro's [upstream #6960](https://github.com/Niko1221/Strata/pull/6960).
+Default off. Both the generic and format-specific four-lane kernels
+use the same helper for full and partial tiles. No tensor-core path,
+gate/up, attention or SF4 change. Restart the process between settings.
+
+Build the standalone CUDA check from the repository root with CUDA 12.x.
+No model weights are needed.
+
+```sh
+nvcc -std=c++17 -arch=sm_61 -O3 --expt-relaxed-constexpr \
+  -Iengine/include -Iengine/src/inkling2/cuda \
+  tools/ink_sk_dn_exact_test.cu -o /tmp/ink-sk-down
+STRATA_INK_SK_DN_EXACT=0 /tmp/ink-sk-down
+STRATA_INK_SK_DN_EXACT=1 /tmp/ink-sk-down
+```
+
+Each format has a fresh reference from the same mode's generic one-row tile.
+Exit 0 means bitwise equality across tile widths, order and dispatch.
+Exit 1 reports mismatches (record the baseline even if it fails).
+Exit 2 indicates a CUDA error or invalid output. This checks row invariance,
+not equality of the two modes or full model correctness.
+
+For the actual spec-check, start with a 512-token prompt and one generated
+token. Keep STRATA_SPEC_CHECK_REPLAY=1, STRATA_SPEC_CHECK_TRACE=1 and
+STRATA_INK_NO_GRAPH=1. Compare exact=0 vs 1 first with
+STRATA_INK_REPLAY_ORDER=0 (original atomic binning). Repeat with orders
+1 and 2, comparing [trace-bin] hashes at equal inputs. Then try 64 forced
+tokens with order 0. If stable, unset REPLAY, TRACE, REPLAY_ORDER and
+NO_GRAPH and rerun plain vs speculative through 30K with the candidate
+flags. Measure prefill and decode separately without tracing before rollout.
