@@ -236,6 +236,9 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     double t_dec0 = now_s();
     int total_gen = 0;
     long st_cycles = 0, st_drafted = 0, st_emitted = 0, st_fallback = 0;
+    const char* df2_hist_env = std::getenv("STRATA_INK_DF2_HIST");
+    const bool df2_hist = df2_hist_env && std::strcmp(df2_hist_env, "1") == 0;
+    long verify_m[10]{};
     if (use_dspark && P == 1) {
         int cur_pos = prompt_len;
         while (total_gen < gen_len && cur_pos < eff_ctx) {
@@ -247,6 +250,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                     0, next_tok[0], cur_pos, rem, emitted, &drafted, err);
                 if (n_emit < 0) { fprintf(stderr, "bench spec err: %s\n", err.c_str()); return 1; }
                 if (n_emit > 0) {
+                    if (df2_hist) ++verify_m[std::min(9, std::max(1, drafted + 1))];
                     ++st_cycles;
                     st_drafted += drafted;
                     st_emitted += n_emit;
@@ -386,6 +390,12 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                st_cycles, st_drafted, st_emitted, st_fallback,
                st_drafted ? (double)(st_emitted - st_cycles) / (double)st_drafted : 0.0,
                st_cycles ? (double)st_emitted / (double)st_cycles : 0.0);
+        if (df2_hist) {
+            printf("[bench-verify] M1=%ld M2=%ld M3=%ld M4=%ld M5=%ld M6=%ld M7=%ld M8=%ld M9plus=%ld emit_per_multi=%.2f\n",
+                   verify_m[1], verify_m[2], verify_m[3], verify_m[4], verify_m[5],
+                   verify_m[6], verify_m[7], verify_m[8], verify_m[9],
+                   st_cycles > verify_m[1] ? double(st_emitted - verify_m[1]) / (st_cycles - verify_m[1]) : 0.0);
+        }
     }
     return 0;
 }

@@ -18,6 +18,7 @@
 #include "strata/core/arch_probe.hpp"
 #include "strata/core/ink_chunk.hpp"
 #include "strata/core/ink_draft_rule.hpp"
+#include "strata/core/ink_df2_adaptive.hpp"
 #include "strata/core/ink_kv_rule.hpp"
 #include "strata/core/volta_forever.hpp"
 
@@ -524,6 +525,13 @@ public:
         }
         const int sm_cc = prop.major * 10 + prop.minor;
         dev_cc_ = sm_cc;
+        auto df2_flag = [](const char* name) {
+            const char* value = std::getenv(name);
+            return value && std::strcmp(value, "1") == 0;
+        };
+        df2_adapt_ = sm_cc == 61 && df2_flag("STRATA_INK_PASCAL_DF2_ADAPT");
+        df2_window_ = df2_adapt_ && df2_flag("STRATA_INK_PASCAL_DF2_WINDOW");
+        df2_policy_ = {};
         if (sm_cc < 80) strata::ink::df2_f32_path() = true;   // NV-OLDER: DFlash 2 runs its FP32 / dp4a form below sm_80 (sizing below needs to know)
 
         {   // COMPACT keeps every expert in one VRAM slab and reads only SF4 / MX8 experts (the loader's own check, ink_runner.cuh). When the model has others it refuses,
@@ -962,7 +970,7 @@ public:
         if (slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot].valid = false;
         if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;
         if (slot >= 0 && slot < (int)slot_hists_.size()) slot_hists_[slot].clear();
-        if (slot == 0) { dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
+        if (slot == 0) { df2_policy_ = {}; dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
         if (bspec_) bspec_->reset_slot(slot);
     }
 
@@ -1215,6 +1223,7 @@ public:
                                    (size_t)strata::ink::kInkHidden * sizeof(float), cudaMemcpyHostToDevice, runner_->st));
             dspark_slot_ = 0;
         } else if (slot == 0) {
+            df2_policy_ = {};
             dspark_slot_ = -1;
             if (dspark_ && dspark_->df2) dspark_->df2->reset_slot(0, seq_len);   // DFlash 2: the ring is rebuilt from the next ingest on
         }
@@ -1357,6 +1366,7 @@ public:
     }
 
     void rollback_slot(int slot, int keep_len) override {
+        if (slot == 0) df2_policy_ = {};
         if (slot == 0 && keep_len >= 0 && (size_t)keep_len < pld_hist_.size()) {
             pld_hist_.resize((size_t)keep_len);
         }
@@ -1956,6 +1966,13 @@ public:
         static const double pct = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_DRAFT_HOST_PCT"); return e ? std::atof(e) : 10.0; }();
         return (double)nh * 100.0 > pct * 3072.0;
     }
+    bool adaptive_df2_greedy(int slot, int pos) const override {
+        return df2_adapt_ && initialized_ && !model_.ls_active && slot == 0 &&
+               dspark_slot_ == 0 && dspark_ && dspark_->ready && dspark_->df2 &&
+               !draft_hybrid_now() && !dspark_->df2_plain_ctx(pos) &&
+               !strata::ink::rtx5090::dspark_opt_on() &&
+               !strata::ink::ink_rtx5060ti_cfg(gpu_id_).pld;
+    }
     bool draft_plain_now(int ctx_pos) const override {
         return strata::core::ink_draft_plain_step(draft_hybrid_now(), ctx_pos, draft_forced_, dev_cc_);
     }
@@ -1971,7 +1988,8 @@ public:
         if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
         // the ONE drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a hybrid card (experts in host memory) a step from kDraftPlainCtxHybrid tokens of context on is a plain step.
         // Per step, so it follows every request; `--draft on` turns it off; with all experts in VRAM the window governor decides alone.
-        if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
+        const bool adaptive = adaptive_df2_greedy(slot, anchor_pos);
+        if (!adaptive && draft_plain_now(anchor_pos)) return 0;
         const bool dspark_opt = strata::ink::rtx5090::dspark_opt_on() && (runner_->d_tree_anc32 != nullptr);
         const bool deep_tree = (runner_->d_tree_anc32 != nullptr);   // deep verify tree allocated (5090 builder or the 5060 Ti PLD graft)
         const int want_cap = (deep_tree && anchor_pos + 24 < eff_max_ctx_ && anchor_pos + 24 < dspark_->max_ctx)
@@ -2205,6 +2223,15 @@ public:
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
         auto st_t0 = sp_now();
+        const bool policy_plain = adaptive && df2_policy_.begin(anchor_pos);
+        const bool tune = adaptive && df2_window_;
+        auto account_df2 = [&](int m, int n) {
+            // Same host interval for both paths. Do not synchronize for profiling.
+            const double gain = df2_policy_.observe(anchor_pos, m, n, sp_ms(st_t0, sp_now()), tune);
+            if (sp_log && gain > 0)
+                std::fprintf(stderr, "[DF2-ADAPT] pos=%d gain=%.3f plain_ms=%.2f next_plain=%d next_wide=%d\n",
+                             anchor_pos, gain, df2_policy_.plain_ms, df2_policy_.plain_left, int(df2_policy_.wide));
+        };
         strata::ink::InkTreeSpec tr{};
         const auto& opt5060_sp = strata::ink::ink_rtx5060ti_cfg(gpu_id_);
         int max_nodes = 0;
@@ -2429,8 +2456,14 @@ public:
                 used_root_pld = true;
             }
         }
-        if (!used_root_pld) {
-            dspark_->draft_beam_tree(anchor_tok, anchor_pos, eff_beam, max_nodes, tr, eff_cost, eff_plain);
+        if (policy_plain) {
+            tr.M = 1;
+        } else if (!used_root_pld) {
+            if (tune && df2_policy_.wide) {
+                dspark_->draft_chain_tree_df2(anchor_tok, anchor_pos, max_nodes, tr, eff_cost, eff_plain, true);
+            } else {
+                dspark_->draft_beam_tree(anchor_tok, anchor_pos, eff_beam, max_nodes, tr, eff_cost, eff_plain);
+            }
             if (opt5060_sp.pld && !slot0_hist_.empty() && !df2_long) {
                 const int max_d = std::min(strata::ink::kInkDeepTreeDepth - 1, std::max(1, eff_max_ctx_ - anchor_pos - 2));
                 const int pld_cap = std::min(opt5060_sp.c1_pld_max_m, runner_->tree_cap);
@@ -2441,7 +2474,7 @@ public:
         real_M = tr.M;
 
         // Fast M == 1 plain CUDA-Graph path when confidence gate chose M=1 (zero tree staging/commit overhead!)
-        if (opt5060_sp.compact_vram && tr.M == 1) {
+        if ((adaptive || opt5060_sp.compact_vram) && tr.M == 1) {
             runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
             auto st_t2 = sp_now();
             int32_t tok_next = 0;
@@ -2454,6 +2487,7 @@ public:
             }
             dspark_->ingest_taps(anchor_pos, 1);
             tree_snap_ready_ = false;
+            if (adaptive) account_df2(1, 1);
             if (sp_log) {
                 static long m1_n = 0; static double m1_d = 0, m1_v = 0, m1_a = 0, m1_c = 0;
                 INK_CK(cudaStreamSynchronize(runner_->st));
@@ -2520,6 +2554,7 @@ public:
                 runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);
         }
         dspark_->ingest_taps_from(runner_->d_taps_compact, anchor_pos, n_emit);
+        if (adaptive) account_df2(real_M, n_emit);
 
         if (spec_cfg_.log) {
             INK_CK(cudaStreamSynchronize(runner_->st));
@@ -3044,6 +3079,8 @@ private:
     std::vector<int32_t> slot0_hist_;
     int dev_cc_ = 90;             // compute capability of the device (the drafter rule: emulated draft steps below sm_80)
     bool draft_forced_ = false;   // --draft on / STRATA_INK_DFLASH2_FORCE=1: the residency-first rule never vetoes the drafter (strata/core/ink_draft_rule.hpp)
+    bool df2_adapt_ = false, df2_window_ = false;
+    strata::core::InkDf2Adaptive df2_policy_{};
     std::vector<std::vector<int32_t>> slot_hists_;
     int    c64_gov_steps_    = 0;
     double c64_gov_emit_sum_ = 0.0;

@@ -2409,7 +2409,7 @@ struct InkDSpark {
     }
     bool df2_plain_ctx(int apos) const { return df2_ctx_cost(apos) >= 0.5; }
 
-    void draft_chain_tree_df2(int32_t anchor_tok, int apos, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio, float plain_margin) {
+    void draft_chain_tree_df2(int32_t anchor_tok, int apos, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio, float plain_margin, bool full_window = false) {
         max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));
         if (df2_plain_ctx(apos)) {   // a plain step: no draft, no window (the ring keeps being fed by the ingest)
             out_tree = InkTreeSpec{};
@@ -2441,7 +2441,7 @@ struct InkDSpark {
         // On a card whose K/V lives (partly) in host memory every verify row reads the whole context again: a window row costs more the longer the context. Measured on the
         // RTX 5060 Ti (32K: a step at M = 8 took 3.3x a plain step, 128K: 8.6x): about 1.3e-5 of a plain step per row and context token, so wide windows are not worth it there.
         const double ctx_row_cost = df2_ctx_cost(apos);
-        if (adaptive_moe_ratio > 0.0f || ctx_row_cost > 0.0) {
+        if (!full_window && (adaptive_moe_ratio > 0.0f || ctx_row_cost > 0.0)) {
             double best_rate = -1.0;
             int best_m = std::min(rtx5090::dspark_opt_on() ? 4 : 3, 8);
             const double ratio = std::max(0.0f, adaptive_moe_ratio);
@@ -2456,6 +2456,9 @@ struct InkDSpark {
             want = best_m;
             last_pred_etok = pref_p[best_m - 1];
             last_m = best_m;
+        } else if (full_window) {
+            last_pred_etok = pref_p[want - 1];
+            last_m = want;
         }
         out_tree = InkTreeSpec{};
         for (int i = 0; i < want; ++i) {
