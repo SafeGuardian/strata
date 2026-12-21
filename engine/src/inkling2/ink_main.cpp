@@ -993,7 +993,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         if (!prefill()) return 1;
         int32_t next = argmax_f32(logits.data(), V);
         b.assign(1, next);
-        if (sc_debug) spec_meta.push_back(-3);
+        if (sc_debug) { spec_meta.push_back(-3); spec_rows.emplace_back(); }
         int pos = P;
         long steps = 0, spec_steps = 0, draft_steps = 0, single_steps = 0, drafted_sum = 0, emitted_sum = 0;
         std::vector<float> lg9(static_cast<size_t>(V) * 9);
@@ -1009,7 +1009,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
                     ++spec_steps;
                     drafted_sum += drafted;
                     emitted_sum += n_emit;
-                    for (int i = 0; i < n_emit && static_cast<int>(b.size()) < n_gen; ++i) { b.push_back(emitted[i]); if (sc_debug) spec_meta.push_back(-2); }
+                    for (int i = 0; i < n_emit && static_cast<int>(b.size()) < n_gen; ++i) { b.push_back(emitted[i]); if (sc_debug) { spec_meta.push_back(-2); spec_rows.emplace_back(); } }
                     next = emitted[n_emit - 1];
                     pos += n_emit;
                     continue;
@@ -1064,8 +1064,8 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         if (!same) printf(" (first difference at generated token %zu: plain %d, speculative %d)", first,
                           first < a1.size() ? a1[first] : -1, first < b.size() ? b[first] : -1);
         if (!same && sc_debug && first > 0 && first < a1.size() && first < b.size()) {
-            // token `first` is produced by the logits of step first-1 in each path
-            const size_t step = first - 1;
+            // token `first` is the argmax of the logits row indexed `first` in both paths
+            const size_t step = first;
             const int meta = first < spec_meta.size() ? spec_meta[first] : -99;
             printf("\n[spec-check-debug] diverging token %zu: spec meta %d (nd=meta/1000, row=meta%%1000; -1 single, -2 fused)\n", first, meta);
             auto top10 = [](const float* lg, int V2) {
@@ -1075,7 +1075,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
                 return std::vector<std::pair<float,int>>(v.begin(), v.begin() + 10);
             };
             const bool have_plain = step < plain_all.size();
-            const bool have_spec = step < spec_rows.size();
+            const bool have_spec = step < spec_rows.size() && !spec_rows[step].empty();
             if (have_plain) {
                 printf("[spec-check-debug] plain top10 at step %zu:", step);
                 for (auto& pr : top10(plain_all[step].data(), V)) printf(" %d=%.4f", pr.second, pr.first);
