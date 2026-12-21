@@ -16,6 +16,9 @@
 #include "ink_rtx5060ti_opt.cuh"
 #include "ink_5060ti_fp8.cuh"
 #include "ink_kernels.cuh"
+#if defined(STRATA_INK_PASCAL_FP32)
+#include "ink_pascal_dense.cuh"
+#endif
 #include "ink_manifest.hpp"
 #include "ink_moe_cuda.cuh"
 #include "ink_rtx5090_kernels.cuh"
@@ -4849,6 +4852,9 @@ struct InkCudaRunner {
                 return;
             }
             if (ti0.fmt == FMT_BF16) {
+#if defined(STRATA_INK_PASCAL_FP32)
+                if (cur_cc == 61 && pascal_dense::try_b16(mp, X, M, K, is_fp16, grid, st)) return;
+#endif
                 if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                     else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
@@ -4864,6 +4870,11 @@ struct InkCudaRunner {
                 return;
             }
             if ((K % 64) == 0 && K <= kInkQDim && (cur_cc == 61 || cur_cc >= 75)) {
+#if defined(STRATA_INK_PASCAL_FP32)
+                if (cur_cc == 61 && K <= kInkQDim && cur_moe_ws && !m.all_sf4_vram &&
+                    pascal_dense::try_q8(mp, X, M, K, grid, cur_moe_ws->xq_sk,
+                                         (size_t)cur_moe_ws->cap_M * (kInkHidden / 64), st)) return;
+#endif
                 if (M == 1) {
                     k_ink_gemv_multi_q8row_m1<<<grid, 128, 0, st>>>(mp, X, K);
                     return;
@@ -4904,6 +4915,9 @@ struct InkCudaRunner {
                 InkMultiProj mp{};
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
                 const int grid = (N + 7) / 8;
+#if defined(STRATA_INK_PASCAL_FP32)
+                if (cur_cc == 61 && pascal_dense::try_b16(mp, X, M, K, is_fp16, grid, st)) return;
+#endif
                 if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                     else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
@@ -5007,6 +5021,11 @@ struct InkCudaRunner {
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
                 if ((K % 64) == 0 && K <= (m.all_sf4_vram ? kInkDsparkInter : kInkQDim) && (cur_cc == 61 || cur_cc >= 75)) {
                     const int grid = (N + 7) / 8;
+#if defined(STRATA_INK_PASCAL_FP32)
+                    if (cur_cc == 61 && K <= kInkQDim && cur_moe_ws && !m.all_sf4_vram &&
+                        pascal_dense::try_q8(mp, X, M, K, grid, cur_moe_ws->xq_sk,
+                                             (size_t)cur_moe_ws->cap_M * (kInkHidden / 64), st)) return;
+#endif
                     if (M == 1 && K <= kInkQDim) {
                         k_ink_gemv_multi_q8row_m1<<<grid, 128, 0, st>>>(mp, X, K);
                         return;
