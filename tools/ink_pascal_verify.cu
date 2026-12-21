@@ -98,13 +98,13 @@ static void check_case(int K, int M, int fmt, int count) {
 }
 
 // Compare both expert outputs, including singleton and partial tiles.
-template<int Rows, bool Packed>
+template<int Rows, bool Packed, bool SF = false, bool MX = false>
 void project(const uint8_t* w, InkExpertDev* ed, InkMoeTables tb,
              float* x, float* h, float* rw, float* y) {
     const dim3 grid(kInkInter / 16, 1);
-    k_ink_moe_gu_sf4_mx8<Rows, false, Packed><<<grid,128>>>(w, ed, tb, x, h);
+    k_ink_moe_gu_sf4_mx8<Rows, false, Packed, SF, MX><<<grid,128>>>(w, ed, tb, x, h);
     CHECK_CUDA(cudaGetLastError());
-    k_ink_moe_dn_sf4_mx8<Rows, false, Packed><<<grid,128>>>(w, ed, tb, h, rw, y);
+    k_ink_moe_dn_sf4_mx8<Rows, false, Packed, SF, MX><<<grid,128>>>(w, ed, tb, h, rw, y);
     CHECK_CUDA(cudaGetLastError());
 }
 
@@ -143,13 +143,18 @@ static void check_expert(bool sf4) {
         for (int i = 0; i < n; ++i) ids[4+i] = n-1-i;
         CHECK_CUDA(cudaMemcpy(meta, ids, sizeof(ids), cudaMemcpyHostToDevice));
         std::vector<float> ref(n * (kInkHidden + kInkInter)), got(ref.size());
-        for (int v = 0; v < 4; ++v) {
+        for (int v = 0; v < 9; ++v) {
             CHECK_CUDA(cudaMemset(out, v ? 0xff : 0, ref.size()*4));
             float* y = out + n * kInkInter;
             if (v == 0) project<4,false>(w, ed, tb, x, out, rw, y);
             if (v == 1) project<2,false>(w, ed, tb, x, out, rw, y);
             if (v == 2) project<4,true>(w, ed, tb, x, out, rw, y);
             if (v == 3) project<2,true>(w, ed, tb, x, out, rw, y);
+            if (v == 4) project<4,false,true,false>(w, ed, tb, x, out, rw, y);
+            if (v == 5) project<4,false,false,true>(w, ed, tb, x, out, rw, y);
+            if (v == 6) project<4,false,true,true>(w, ed, tb, x, out, rw, y);
+            if (v == 7) project<4,true,false,true>(w, ed, tb, x, out, rw, y);
+            if (v == 8) project<1,true>(w, ed, tb, x, out, rw, y);
             CHECK_CUDA(cudaMemcpy(got.data(), out, got.size()*4, cudaMemcpyDeviceToHost));
             if (!v) ref = got;
             else if (std::memcmp(ref.data(), got.data(), got.size()*4)) {

@@ -533,6 +533,7 @@ public:
         pascal_multi_ = false;
         pascal_kd_ = 3;
         pascal_batches_ = 0;
+        pascal_direct_taps_ = sm_cc == 61 && df2_flag("STRATA_INK_PASCAL_DIRECT_TAPS");
         df2_window_ = df2_adapt_ && df2_flag("STRATA_INK_PASCAL_DF2_WINDOW");
         df2_policy_ = {};
         if (sm_cc < 80) strata::ink::df2_f32_path() = true;   // NV-OLDER: DFlash 2 runs its FP32 / dp4a form below sm_80 (sizing below needs to know)
@@ -2573,11 +2574,19 @@ public:
             runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
         runner_->elastic_kv.commit_tier2_tree(
             runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
-        for (int t = 0; t < 4; ++t) {
-            strata::ink::k_ink_compact_taps<<<n_emit, 256, 0, runner_->st>>>(
-                runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);
+        // Linear DFlash paths are already a contiguous prefix of the tap
+        // buffer. Preserve compaction if a future builder selects a branch.
+        bool contiguous = pascal_direct_taps_ && dspark_->df2;
+        for (int i = 0; contiguous && i < n_emit; ++i) contiguous = path[i] == i;
+        if (contiguous) {
+            dspark_->ingest_taps(anchor_pos, n_emit);
+        } else {
+            for (int t = 0; t < 4; ++t) {
+                strata::ink::k_ink_compact_taps<<<n_emit, 256, 0, runner_->st>>>(
+                    runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);
+            }
+            dspark_->ingest_taps_from(runner_->d_taps_compact, anchor_pos, n_emit);
         }
-        dspark_->ingest_taps_from(runner_->d_taps_compact, anchor_pos, n_emit);
         if (adaptive) account_df2(real_M, n_emit);
 
         if (spec_cfg_.log) {
@@ -3132,6 +3141,7 @@ private:
     bool pascal_multi_ = false;
     int pascal_kd_ = 3;
     unsigned long long pascal_batches_ = 0;
+    bool pascal_direct_taps_ = false;
     bool df2_adapt_ = false, df2_window_ = false;
     strata::core::InkDf2Adaptive df2_policy_{};
     std::vector<std::vector<int32_t>> slot_hists_;
