@@ -24,7 +24,20 @@
 
 namespace strata::ink {
 
-template <int RG, bool RegisterQ = false, bool FarBias = false, bool OneExp = false>
+// E4M3FN and binary16 differ by eight bias bits. Widening the fraction
+// by seven places preserves subnormals too. Match Pascal's zero for 0x7f/ff.
+__device__ __forceinline__ float ink_pascal_fp8_byte(unsigned b) {
+    const unsigned mag = b & 127u;
+    const unsigned short h = (unsigned short)(((b & 128u) << 8) | (mag << 7));
+    return mag == 127u ? 0.f : __half2float(__ushort_as_half(h)) * 256.f;
+}
+
+__device__ __forceinline__ float4 ink_pascal_fp8_vec(unsigned w, float scale) {
+    return make_float4(ink_pascal_fp8_byte(w) * scale, ink_pascal_fp8_byte(w >> 8) * scale,
+                       ink_pascal_fp8_byte(w >> 16) * scale, ink_pascal_fp8_byte(w >> 24) * scale);
+}
+
+template <int RG, bool RegisterQ = false, bool FarBias = false, bool OneExp = false, bool FastFP8 = false>
 __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
     const float* __restrict__ q,          // [M, 24, 128]
     const float* __restrict__ rel_table,  // [M, 24, 1025]
@@ -140,7 +153,15 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
         float4 ck4 = make_float4(0.f, 0.f, 0.f, 0.f), cv4 = ck4;
         if (!from_tree) {
             if (kp < 0 || kp >= kv.cap_pos) continue;   // the old kernel skips the key for every row
-            ink_kv_load4(kv, slot0, kp, kh, lane, ck4, cv4);
+            if constexpr (FastFP8) {
+                // Dispatch restricts this path to global, GPU-only FP8.
+                const size_t h = ((size_t)slot0 * kv.cap_pos + kp) * kInkKVHeads + kh;
+                const size_t b = h * kInkHeadDim + lane * 4;
+                ck4 = ink_pascal_fp8_vec(*reinterpret_cast<const unsigned*>(kv.k_f8 + b), kv.k_sc[h]);
+                cv4 = ink_pascal_fp8_vec(*reinterpret_cast<const unsigned*>(kv.v_f8 + b), kv.v_sc[h]);
+            } else {
+                ink_kv_load4(kv, slot0, kp, kh, lane, ck4, cv4);
+            }
         }
 #pragma unroll
         for (int i = 0; i < RG; ++i) {
@@ -253,6 +274,13 @@ __global__ void k_shared_selfcheck_f16(__half* p, const float* src, size_t n) {
     for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) p[i] = __float2half_rn(src[i]);
 }
 
+__global__ void k_shared_selfcheck_bytes(uint8_t* k, uint8_t* v, size_t n) {
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        k[i] = uint8_t(i * 73 + (i >> 7));
+        v[i] = uint8_t(i * 13 + (i >> 7) + 71);
+    }
+}
+
 inline bool ink_shared_selfcheck(int rg, int variant = 0, int rows = 8) {
     if (rows < 2 || rows > 8) return false;
     constexpr int kCap = 6000, kSp = kInkAttnMaxSplits, kTp0 = 5000;
@@ -293,6 +321,17 @@ inline bool ink_shared_selfcheck(int rg, int variant = 0, int rows = 8) {
         cudaMemcpy(dep, hd, sizeof(hd), cudaMemcpyHostToDevice);
         InkKvVisitDesc kv{};
         kv.k_f16 = hk; kv.v_f16 = hv; kv.cap_pos = kCap; kv.dev_cap = kCap; kv.host_cap = 0; kv.is_swa = false; kv.kv_fmt = 0;
+        if (variant & 8) {
+            // Reuse the scratch allocations. Exercise all 256 codes and
+            // independent scales with the ordinary split-K kernel as oracle.
+            kv.kv_fmt = 1;
+            kv.k_f8 = reinterpret_cast<uint8_t*>(hk);
+            kv.v_f8 = reinterpret_cast<uint8_t*>(hv);
+            kv.k_sc = fk; kv.v_sc = fv;
+            k_shared_selfcheck_bytes<<<256, 256>>>(kv.k_f8, kv.v_f8, kv_n);
+            k_shared_selfcheck_fill<<<256, 256>>>(fk, kv_n / kInkHeadDim, 19, 0.02f);
+            k_shared_selfcheck_fill<<<256, 256>>>(fv, kv_n / kInkHeadDim, 23, 0.02f);
+        }
         cudaMemset(pm[0], 0xFF, np * 4); cudaMemset(pl[0], 0xFF, np * 4); cudaMemset(po[0], 0xFF, np * kInkHeadDim * 4);
         cudaMemset(pm[1], 0x00, np * 4); cudaMemset(pl[1], 0x00, np * 4); cudaMemset(po[1], 0x00, np * kInkHeadDim * 4);
         k_ink_flash_gqa_splitk<<<dim3(kInkKVHeads, kSp, kM), 128>>>(q, rel, sinks, kv, nullptr, 0, pos, tk, tv, anc, dep, 0, pm[0], pl[0], po[0], kM, kSp);
@@ -345,10 +384,11 @@ inline bool ink_launch_splitk_shared_raw(
     cudaStream_t st, int rg, const float* q, const float* rel_table, const float* sinks, const InkKvVisitDesc& kv, int slot0, const int32_t* q_pos,
     const float* tree_k, const float* tree_v, const uint8_t* tree_anc, float* part_m, float* part_l, float* part_o, int M, int n_splits, int variant) {
     if (rg <= 0 || kv.is_swa || M < 2) return false;
+    if (kv.kv_fmt != 1 || kv.host_cap != 0) variant &= ~8;
 #define INK_SHARED_CASE(ID, R, REG, FAR)                                                                                                       \
     case ID: {                                                                                                                    \
         const unsigned grid = (unsigned)(kInkKVHeads * n_splits * ((M + R - 1) / R));                                            \
-        k_ink_flash_gqa_splitk_shared<R, REG, FAR, (ID >= 40)><<<grid, 128, 0, st>>>(q, rel_table, sinks, kv, slot0, q_pos, tree_k, tree_v, tree_anc, \
+        k_ink_flash_gqa_splitk_shared<R, REG, FAR, ((ID / 10) & 4) != 0, (ID >= 80)><<<grid, 128, 0, st>>>(q, rel_table, sinks, kv, slot0, q_pos, tree_k, tree_v, tree_anc, \
                                                                part_m, part_l, part_o, M, n_splits);                             \
         return true;                                                                                                             \
     }
@@ -367,6 +407,9 @@ inline bool ink_launch_splitk_shared_raw(
         INK_SHARED_CASE(42, 2, false, false)
         INK_SHARED_CASE(52, 2, true, false)
         INK_SHARED_CASE(72, 2, true, true)
+        INK_SHARED_CASE(82, 2, false, false)
+        INK_SHARED_CASE(92, 2, true, false)
+        INK_SHARED_CASE(112, 2, true, true)
         default: return false;
     }
 #undef INK_SHARED_CASE
@@ -413,13 +456,22 @@ struct InkPascalSchedule {
         // ONE_EXP alone uses the two-row shared-Q control. AUTO keeps
         // small M on the plain path and switches to register Q at M6.
         const bool far = enabled("STRATA_INK_PASCAL_LONG_ATTN");
+        const bool fast_fp8 = automatic && !single && enabled("STRATA_INK_PASCAL_FAST_FP8");
         for (int m = automatic ? 4 : 2; m <= 8; ++m) {
             const bool reg = automatic && m >= 6;
             const int v = (reg ? 1 : 0) | (reg && far ? 2 : 0) | (single ? 4 : 0);
             const bool ok = ink_shared_selfcheck(2, v, m);
             std::fprintf(stderr, "[InkCUDA] Pascal schedule M=%d variant=%d self-check=%s\n",
                          m, v, ok ? "passed" : "failed, disabled");
-            if (ok) by_m[m] = {2, v};
+            if (ok) {
+                by_m[m] = {2, v};
+                if (fast_fp8) {
+                    const bool pass = ink_shared_selfcheck(2, v | 8, m);
+                    std::fprintf(stderr, "[InkCUDA] Pascal fast FP8 M=%d self-check=%s\n",
+                                 m, pass ? "passed" : "failed, falling back");
+                    if (pass) by_m[m] = {2, v | 8};
+                }
+            }
         }
     }
 };

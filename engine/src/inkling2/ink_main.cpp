@@ -138,6 +138,12 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     }
     BackendOpts bo = bopts;
     bo.enable_dspark = use_dspark;
+    const char* strict_env = std::getenv("STRATA_INK_BENCH_STRICT");
+    const bool strict_ctx = strict_env && std::strcmp(strict_env, "1") == 0;
+    if (strict_ctx && (prompt_len < 1 || gen_len < 1 || (long long)prompt_len + gen_len > bo.max_ctx)) {
+        fprintf(stderr, "[bench] strict: invalid request or prompt + generation exceeds max-context=%d\n", bo.max_ctx);
+        return 2;
+    }
     if (prompt_len + gen_len > bo.max_ctx) {
         bo.max_ctx = prompt_len + gen_len + 16;
     }
@@ -147,6 +153,11 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         return 1;
     }
     const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : bo.max_ctx;
+    if (strict_ctx) {
+        fprintf(stderr, "[bench] strict: requested=%d effective=%d prompt=%d gen=%d\n",
+                bo.max_ctx, eff_ctx, prompt_len, gen_len);
+        if (eff_ctx < bo.max_ctx) return 2;
+    }
     if (prompt_len >= eff_ctx) {
         fprintf(stderr, "[bench] clamping prompt_len %d -> %d to fit effective max_ctx=%d\n", prompt_len, std::max(1, eff_ctx - 1), eff_ctx);
         prompt_len = std::max(1, eff_ctx - 1);
@@ -200,6 +211,10 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                 fprintf(stderr, "[bench] loaded %zu real corpus tokens from %s\n", corpus_toks.size(), cp);
             }
         }
+    }
+    if (strict_ctx && corpus_toks.size() < (size_t)prompt_len + (size_t)(P - 1) * 997u) {
+        fprintf(stderr, "[bench] strict: missing or short corpus (%zu tokens), refusing synthetic or wrapped input\n", corpus_toks.size());
+        return 2;
     }
     // Synthetic or corpus prompt per slot
     std::vector<int32_t> next_tok(P, 100);
