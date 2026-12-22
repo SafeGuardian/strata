@@ -59,6 +59,15 @@ int main() {
                 tb.pairs[m] = pid;
                 std::memcpy(h+m*H, inputs.data()+pid*H, H*sizeof(*h));
             }
+            // Use an independent mode-1 reference for mode 2, including
+            // the first tile. A consistent but changed rounding must fail.
+            if (ref.empty() && ink_sk_dn_exact_rows() == 2) {
+                check(cudaMemset(y, 0xff, N*D*sizeof(float)));
+                launch_ink_moe_dn_sk_mask_impl<1, 1>(grid, nullptr, 0, body, ed, tb, h, weight, y);
+                check(cudaGetLastError());
+                check(cudaDeviceSynchronize());
+                ref.assign(y, y+N*D);
+            }
             for (int tile : {1, 4, 16}) {
                 check(cudaMemset(y, 0xff, N*D*sizeof(float)));
                 if (tile == 1) launch_ink_moe_dn_sk_mask<1>(grid, nullptr, mask, body, ed, tb, h, weight, y);

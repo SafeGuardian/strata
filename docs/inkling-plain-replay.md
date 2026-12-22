@@ -74,13 +74,18 @@ nvcc -std=c++17 -arch=sm_61 -O3 --expt-relaxed-constexpr \
   tools/ink_sk_dn_exact_test.cu -o /tmp/ink-sk-down
 STRATA_INK_SK_DN_EXACT=0 /tmp/ink-sk-down
 STRATA_INK_SK_DN_EXACT=1 /tmp/ink-sk-down
+STRATA_INK_SK_DN_EXACT=2 /tmp/ink-sk-down
 ```
 
-Each format has a fresh reference from the same mode's generic one-row tile.
+Mode 0 uses the original arithmetic. Mode 1 is the out-of-line reference.
+Mode 2 reuses unpacked weights across rows and specifies RN multiplies
+and FMAs to match the mode 1 PTX observed on CUDA 12.8 sm_61.
+The mode 2 test compares every output against the generic mode 1
+single-row tile on the same inputs. Modes 0 and 1 retain their own
+single-row reference.
 Exit 0 means bitwise equality across tile widths, order and dispatch.
 Exit 1 reports mismatches (record the baseline even if it fails).
-Exit 2 indicates a CUDA error or invalid output. This checks row invariance,
-not equality of the two modes or full model correctness.
+Exit 2 indicates a CUDA error or invalid output. These isolated checks do not establish full model correctness.
 
 For the actual spec-check, start with a 512-token prompt and one generated
 token. Keep STRATA_SPEC_CHECK_REPLAY=1, STRATA_SPEC_CHECK_TRACE=1 and
@@ -90,3 +95,18 @@ STRATA_INK_REPLAY_ORDER=0 (original atomic binning). Repeat with orders
 tokens with order 0. If stable, unset REPLAY, TRACE, REPLAY_ORDER and
 NO_GRAPH and rerun plain vs speculative through 30K with the candidate
 flags. Measure prefill and decode separately without tracing before rollout.
+
+## Candidate evaluation
+
+Keep replay order at 0. Check mode 1 then 2 with graphs on, TRACE off,
+same prompts and build flags. Compare the first-pass logits hashes across
+modes as well as within each three-pass replay. Start with 512/64 and 4K.
+Keep the same input IDs after a mismatch. A within-mode pass alone can
+miss a consistent change to arithmetic. Record plain and speculative
+results separately. Retain the strict token result even for a near tie.
+
+Check the thermal guard before load and abort the run if monitoring dies.
+With trace/replay disabled compare 1/2/2/1 and 2/1/1/2 on the same 4K/256
+workload. Record clocks, temperatures, prefill, decode and emitted tokens
+per cycle. Exclude interrupted pairs. Recheck API performance and long
+contexts before promotion.
