@@ -2444,7 +2444,7 @@ struct InkDSpark {
     bool df2_plain_ctx(int apos) const { return df2_ctx_cost(apos) >= 0.5; }
 
     void draft_chain_tree_df2(int32_t anchor_tok, int apos, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio, float plain_margin, bool full_window = false,
-                              strata::core::InkDf2CostV2* cost_v2 = nullptr) {
+                              strata::core::InkDf2CostV2* cost_v2 = nullptr, int min_m = 0) {
         max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));
 #if defined(STRATA_INK_PASCAL_FP32)
         if (df2_xlong_active(apos)) max_nodes = std::min(max_nodes, df2_xlong.max_m);
@@ -2465,8 +2465,14 @@ struct InkDSpark {
         int32_t ids[7] = {};
         float conf[7] = {};
         const int32_t slot0 = 0;
-        if (!df2->draft(1, &slot0, &anchor_tok, &apos, ids, conf))
+        const bool draft_ok = df2->draft(1, &slot0, &anchor_tok, &apos, ids, conf);
+        if (!draft_ok)
             for (int s = 0; s < 7; ++s) { ids[s] = anchor_tok; conf[s] = 0.0f; }
+        if (min_m) {
+            min_m = draft_ok ? std::min(min_m, std::min(8, max_nodes)) : 0;
+            for (int j = 0; j + 1 < min_m; ++j)
+                if (!std::isfinite(conf[j]) || conf[j] <= 0.f) min_m = 0;
+        }
         double pref_p[9];
         pref_p[0] = 1.0;
         double cum = 1.0;
@@ -2502,6 +2508,11 @@ struct InkDSpark {
             want = cost_v2->choose(apos, want, std::min(max_nodes, 8), pref_p);
             last_pred_etok = pref_p[want - 1];
             last_m = want;
+        }
+        if (want < min_m) {
+            want = min_m;
+            last_m = want;
+            last_pred_etok = pref_p[want - 1];
         }
         out_tree = InkTreeSpec{};
         for (int i = 0; i < want; ++i) {
