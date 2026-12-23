@@ -6085,11 +6085,13 @@ struct InkCudaRunner {
                         p0_val, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
                 } else {
                     // opt-in (STRATA_INK_VERIFY_SHARED_KV, off by default; LCTX, f-lctx 1cb531beb): a global-visit verify step reads each KV cell once for a group of rows; bit-identical partials
-                    const auto pascal_tile = mode == 2 && M >= 2 && M <= 8
+                    const bool m1_tile = M == 1 && (mode == 0 || mode == 2) && pascal_schedule.wide_fp8[1].rows;
+                    const auto pascal_tile = m1_tile || (mode == 2 && M >= 2 && M <= 8)
                         ? pascal_schedule.pick(M, kv_desc[visit]) : InkPascalTile{};
                     const bool tiled = pascal_tile.rows &&
                         ink_launch_splitk_shared_raw(st, pascal_tile.rows, d_q, d_rel_table, d_sinks, kv_desc[visit],
-                            slot0, d_pos, d_k, d_v, d_tree_anc, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp, pascal_tile.variant);
+                            slot0, d_pos, mode == 2 ? d_k : nullptr, mode == 2 ? d_v : nullptr,
+                            mode == 2 ? d_tree_anc : nullptr, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp, pascal_tile.variant);
                     if (!tiled && !(mode == 2 && ink_launch_splitk_shared(st, d_q, d_rel_table, d_sinks, kv_desc[visit], slot0, d_pos, d_k, d_v,
                                                                 d_tree_anc, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp))) {
                     static const bool rows_first = [] {
