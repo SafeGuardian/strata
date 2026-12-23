@@ -8,6 +8,7 @@
 
 #include "ink_cuda.cuh"
 #include "ink_dspark.cuh"
+#include "ink_df2_gate.hpp"
 #include "ink_rtx5090_bspec.cuh"
 #include "ink_runner.cuh"
 #include "ink_5090_draft_policy.cuh"
@@ -530,6 +531,9 @@ public:
             const char* value = std::getenv(name);
             return value && std::strcmp(value, "1") == 0;
         };
+        xlong_gate_on_ = sm_cc == 61 && df2_flag("STRATA_INK_PASCAL_DF2_XLONG_GATE");
+        xlong_trace_ = sm_cc == 61 && df2_flag("STRATA_INK_PASCAL_DF2_XLONG_TRACE");
+        xlong_min_ = sm_cc == 61 ? strata::ink::ink_df2_floor(std::getenv("STRATA_INK_PASCAL_DF2_XLONG_MIN_M")) : 0;
         df2_v2_on_ = sm_cc == 61 && df2_flag("STRATA_INK_DF2_COST_ADAPT_V2");
         df2_cost_on_ = df2_v2_on_ || (sm_cc == 61 && df2_flag("STRATA_INK_DF2_COST_ADAPT"));
         df2_adapt_ = sm_cc == 61 && df2_flag("STRATA_INK_PASCAL_DF2_ADAPT");
@@ -538,7 +542,7 @@ public:
         pascal_batches_ = 0;
         pascal_direct_taps_ = sm_cc == 61 && df2_flag("STRATA_INK_PASCAL_DIRECT_TAPS");
         df2_window_ = df2_adapt_ && df2_flag("STRATA_INK_PASCAL_DF2_WINDOW");
-        df2_policy_ = {}; df2_cost_ = {}; df2_v2_.reset();
+        df2_policy_ = {}; df2_cost_ = {}; df2_v2_.reset(); xlong_gate_.reset();
         if (sm_cc < 80) strata::ink::df2_f32_path() = true;   // NV-OLDER: DFlash 2 runs its FP32 / dp4a form below sm_80 (sizing below needs to know)
 
         {   // COMPACT keeps every expert in one VRAM slab and reads only SF4 / MX8 experts (the loader's own check, ink_runner.cuh). When the model has others it refuses,
@@ -993,7 +997,7 @@ public:
         if (slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot].valid = false;
         if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;
         if (slot >= 0 && slot < (int)slot_hists_.size()) slot_hists_[slot].clear();
-        if (slot == 0) { df2_policy_ = {}; df2_cost_ = {}; df2_v2_.reset(); dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
+        if (slot == 0) { df2_policy_ = {}; df2_cost_ = {}; df2_v2_.reset(); xlong_gate_.reset(); dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
         if (pascal_multi_ && dspark_ && dspark_->df2) dspark_->df2->reset_slot(slot, 0);
         if (bspec_) bspec_->reset_slot(slot);
     }
@@ -1248,7 +1252,7 @@ public:
                                    (size_t)strata::ink::kInkHidden * sizeof(float), cudaMemcpyHostToDevice, runner_->st));
             dspark_slot_ = 0;
         } else if (slot == 0) {
-            df2_policy_ = {}; df2_cost_ = {}; df2_v2_.reset();
+            df2_policy_ = {}; df2_cost_ = {}; df2_v2_.reset(); xlong_gate_.reset();
             dspark_slot_ = -1;
             if (dspark_ && dspark_->df2) dspark_->df2->reset_slot(0, seq_len);   // DFlash 2: the ring is rebuilt from the next ingest on
         }
@@ -1391,7 +1395,7 @@ public:
     }
 
     void rollback_slot(int slot, int keep_len) override {
-        if (slot == 0) { df2_policy_ = {}; df2_cost_ = {}; df2_v2_.reset(); }
+        if (slot == 0) { df2_policy_ = {}; df2_cost_ = {}; df2_v2_.reset(); xlong_gate_.reset(); }
         if (slot == 0 && keep_len >= 0 && (size_t)keep_len < pld_hist_.size()) {
             pld_hist_.resize((size_t)keep_len);
         }
@@ -1994,8 +1998,17 @@ public:
         static const double pct = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_DRAFT_HOST_PCT"); return e ? std::atof(e) : 10.0; }();
         return (double)nh * 100.0 > pct * 3072.0;
     }
+    bool xlong_eligible(int pos) const {
+#if defined(STRATA_INK_PASCAL_FP32)
+        return dspark_ && dspark_->df2 && dspark_->df2_xlong_active(pos);
+#else
+        (void)pos;
+        return false;
+#endif
+    }
+
     bool adaptive_df2_greedy(int slot, int pos) const override {
-        return df2_adapt_ && initialized_ && !model_.ls_active && slot == 0 &&
+        return (df2_adapt_ || (xlong_gate_on_ && initialized_ && xlong_eligible(pos))) && initialized_ && !model_.ls_active && slot == 0 &&
                dspark_slot_ == 0 && dspark_ && dspark_->ready && dspark_->df2 &&
                !draft_hybrid_now() && !dspark_->df2_plain_ctx(pos) &&
                !strata::ink::rtx5090::dspark_opt_on() &&
@@ -2251,19 +2264,40 @@ public:
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
         auto st_t0 = sp_now();
-        const bool policy_plain = adaptive && df2_policy_.begin(anchor_pos);
+        // Recheck residency after KV growth. Own the policy only inside XLONG.
+        const bool xl = (xlong_gate_on_ || xlong_min_) && !deep_tree && !dspark_opt &&
+            !draft_hybrid_now() && !strata::ink::ink_rtx5060ti_cfg(gpu_id_).pld && xlong_eligible(anchor_pos);
+        const bool gate = xl && xlong_gate_on_ && adaptive;
+        const bool sample = gate && max_emit >= 8;
+        const bool trace = xlong_trace_ && dspark_->df2 && !dspark_opt && !deep_tree;
+        const bool policy_plain = gate ? (sample ? xlong_gate_.begin(anchor_pos) : !xlong_gate_.winning)
+                                       : adaptive && df2_policy_.begin(anchor_pos);
         // Keep normal eligibility and any plain-step backoff. Do not mix
         // two window controllers or train on the truncated request tail.
-        const bool cost_trial = df2_cost_on_ && !policy_plain && dspark_->df2 &&
+        const bool cost_trial = !gate && df2_cost_on_ && !policy_plain && dspark_->df2 &&
             !dspark_->df2_plain_ctx(anchor_pos) && !dspark_opt && !deep_tree &&
             !draft_hybrid_now() && runner_->tree_cap >= 8 && max_emit >= 8 &&
             !strata::ink::ink_rtx5060ti_cfg(gpu_id_).pld;
         const bool use_v2 = cost_trial && df2_v2_on_;
         const int cost_rows = cost_trial && !use_v2 ? df2_cost_.begin(anchor_pos) : 0;
-        const bool tune = adaptive && df2_window_ && !df2_cost_on_;
-        auto account_df2 = [&](int m, int n) {
+        const bool tune = !gate && adaptive && df2_window_ && !df2_cost_on_;
+        auto account_df2 = [&](int m, int n, auto t1, auto t3) {
             // Same host interval for both paths. Do not synchronize for profiling.
-            const double ms = sp_ms(st_t0, sp_now());
+            const auto end = sp_now();
+            const double ms = sp_ms(st_t0, end);
+            const bool decision = sample && xlong_gate_.observe(anchor_pos, n, ms);
+            if (trace) {
+                std::fprintf(stderr, "[DF2-XL] pos=%d M=%d emit=%d gate=%d plain=%d sample=%d draft_ms=%.3f verify_argmax_ms=%.3f commit_submit_ms=%.3f total_ms=%.3f ms_tok=%.3f\n",
+                             anchor_pos, m, n, int(gate), int(policy_plain), int(sample),
+                             sp_ms(st_t0, t1), sp_ms(t1, t3), sp_ms(t3, end), ms, ms / n);
+            }
+            if (gate) {
+                if (decision && (trace || sp_log))
+                    std::fprintf(stderr, "[DF2-GATE] pos=%d plain_ms_tok=%.3f spec_ms_tok=%.3f win=%d next_plain=%d\n",
+                                 anchor_pos, xlong_gate_.plain_ms, xlong_gate_.spec_ms,
+                                 int(xlong_gate_.winning), xlong_gate_.plain_left);
+                return;
+            }
             if (use_v2) {
                 df2_v2_.observe(anchor_pos, m, n, ms);
                 if (sp_log)
@@ -2509,6 +2543,8 @@ public:
                 dspark_->draft_chain_tree_df2(anchor_tok, anchor_pos, max_nodes, tr, eff_cost, eff_plain, false, &df2_v2_);
             } else if (cost_rows) {
                 dspark_->draft_chain_tree_df2(anchor_tok, anchor_pos, cost_rows, tr, eff_cost, eff_plain, true);
+            } else if (xl && xlong_min_ && max_emit >= xlong_min_) {
+                dspark_->draft_chain_tree_df2(anchor_tok, anchor_pos, max_nodes, tr, eff_cost, eff_plain, false, nullptr, xlong_min_);
             } else if (tune && df2_policy_.wide) {
                 dspark_->draft_chain_tree_df2(anchor_tok, anchor_pos, max_nodes, tr, eff_cost, eff_plain, true);
             } else {
@@ -2537,7 +2573,7 @@ public:
             }
             dspark_->ingest_taps(anchor_pos, 1);
             tree_snap_ready_ = false;
-            if (adaptive || cost_trial) account_df2(1, 1);
+            if (adaptive || cost_trial || trace) account_df2(1, 1, st_t1, st_t3);
             if (sp_log) {
                 static long m1_n = 0; static double m1_d = 0, m1_v = 0, m1_a = 0, m1_c = 0;
                 INK_CK(cudaStreamSynchronize(runner_->st));
@@ -2612,7 +2648,7 @@ public:
             }
             dspark_->ingest_taps_from(runner_->d_taps_compact, anchor_pos, n_emit);
         }
-        if (adaptive || cost_trial) account_df2(real_M, n_emit);
+        if (adaptive || cost_trial || trace) account_df2(real_M, n_emit, st_t1, st_t3);
 
         if (spec_cfg_.log) {
             INK_CK(cudaStreamSynchronize(runner_->st));
@@ -3167,6 +3203,9 @@ private:
     int pascal_kd_ = 3;
     unsigned long long pascal_batches_ = 0;
     bool pascal_direct_taps_ = false;
+    strata::ink::InkDf2Gate xlong_gate_{};
+    bool xlong_gate_on_ = false, xlong_trace_ = false;
+    int xlong_min_ = 0;
     bool df2_v2_on_ = false;
     strata::core::InkDf2CostV2 df2_v2_{};
     bool df2_cost_on_ = false;
