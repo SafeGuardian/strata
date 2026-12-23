@@ -547,11 +547,22 @@ inline int prompt_ckpt_position(const std::vector<int32_t>& ids, int64_t tail_ro
     return at;
 }
 
+// Automatic pins use the existing shared checkpoint (including ShortConv
+// and SWA), never a truncation of live KV. Leave room for a changing tail.
+inline int ink_auto_pin_boundary(int n, int chunk) {
+    if (n < 8192 || chunk <= 0) return 0;
+    const int tail = std::max(2048, n / 16);
+    return ((n - tail) / chunk) * chunk;
+}
+
 inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& backend) {
     const InkCfg& c = mf.m.c;
     const int V = c.vocab_unpadded;
     const int P = std::max(1, std::min(kMaxParallelSlots, cfg.bopts.parallel));
     const int chunk_sz = std::max(1, backend.effective_chunk() > 0 ? backend.effective_chunk() : cfg.bopts.chunk);
+    const char* auto_pin_env = std::getenv("STRATA_INK_AUTO_PIN");
+    const bool auto_pin_enabled = auto_pin_env && std::string(auto_pin_env) == "1" &&
+                                  P == 1 && backend.supports_shared_checkpoint();
     // STRATA_INK_PREFILL_CAP=N: tokens of prompt read per step while another slot decodes (default 0 = no cap, as before).
     // It only moves time between the request that reads and the ones that decode (measured on an RTX 5090, 4096-token prompt read
     // while another request decodes: cap 64 / 128 / 256 / none = decode 24 / 21 / 17 / 12.6 tok/s, prompt first token after
@@ -893,6 +904,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.active = false;
             return false;
         }
+        const bool auto_pin = auto_pin_enabled && pg.images.empty() && pg.pin == 0 &&
+                              !pg.no_ckpt && rq.prompt_len >= 8192;
+        const int next_pin = auto_pin ? ink_auto_pin_boundary(rq.prompt_len, chunk_sz) : pg.pin;
+        // A follow-up can have a different length. Match the saved boundary
+        // before selecting where to checkpoint the new prompt.
+        const int saved_pin = static_cast<int>(rq.shared_prefix.size());
+        const int lookup_pin = auto_pin ? saved_pin : pg.pin;
         // Prefix reuse check (#6627): prefer full cached_prefix match, else restore prompt-end checkpoint!
         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
@@ -915,9 +933,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (m == plen && pics_match(rq.ckpt_pics, plen, rq.prompt_pics)) ckpt_match = plen;
             }
             int shared_match = 0;
-            if (pg.images.empty() && pg.pin > 0 && static_cast<int>(rq.shared_prefix.size()) == pg.pin &&
+            if (pg.images.empty() && lookup_pin > 0 && lookup_pin < rq.prompt_len && saved_pin == lookup_pin &&
                 std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_ids.begin())) {
-                shared_match = pg.pin;
+                shared_match = lookup_pin;
             }
             // #7620 (--slot-cache-mib): a parked conversation this prompt starts with, longer than anything the slot itself offers, comes back; and the slot's
             // own conversation is parked first when this request is about to overwrite it (neither its stream nor its checkpoint continues into this prompt)
@@ -1018,7 +1036,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // the slot's resident prefix now continues as this request's prompt: its pictures are this prompt's pictures (the ones inside the reused part are equal by the test above)
         rq.cached_pics = rq.prompt_pics;
         if (reuse < static_cast<int>(rq.shared_prefix.size())) rq.shared_prefix.clear();
-        rq.pin = pg.images.empty() ? pg.pin : 0;
+        rq.pin = pg.images.empty() ? next_pin : 0;
+        if (auto_pin)
+            std::fprintf(stderr, "[InkAutoPin] slot=%d prompt=%d saved=%d reuse=%d target=%d\n",
+                         rq.slot, rq.prompt_len, saved_pin, reuse, rq.pin);
         rq.shared_pending = rq.pin > reuse && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
         rq.reused_tokens = reuse;
         // ckpt=0 (a later pass of one request: the thinking budget's wrap-up, a reply written again): the checkpoint of the
