@@ -12,6 +12,7 @@
 #pragma once
 #include "strata/core/ink_df2_cost.hpp"
 
+#include "ink_df2_xlong.hpp"
 #include "ink_runner.cuh"
 #include "ink_dflash2.cuh"   // opt-in DFlash 2 drafter (STRATA_INK_DRAFTER=dflash2); every hook of it below starts with `if (df2)`
 
@@ -1240,6 +1241,9 @@ struct InkDSpark {
 
     // Opt-in DFlash 2 drafter (STRATA_INK_DRAFTER=dflash2): when set, the entry points below hand over to it and DSpark's own buffers are not allocated.
     InkDFlash2* df2 = nullptr;
+#if defined(STRATA_INK_PASCAL_FP32)
+    InkDf2XLong df2_xlong = InkDf2XLong::from_env();
+#endif
 
     InkDSpark(InkCudaRunner& runner) : r(runner), m(runner.m) {}
 
@@ -1274,6 +1278,11 @@ struct InkDSpark {
         ready = true;
         // the 5060 Ti family's multi-user chain verify asks for this flag (it was DSpark's mapped-host multi-slot mode)
         if (ink_rtx5060ti_cfg(m.primary_gpu).c64_spec && r.max_slots >= 16 && m.all_sf4_vram) multislot_ready = true;
+#if defined(STRATA_INK_PASCAL_FP32)
+        if (df2_xlong.enabled)
+            std::fprintf(stderr, "[InkDFlash2] Pascal XLONG requested: max_M=%d row_pct=%d eligible_at_load=%d (residency rechecked per step)\n",
+                         df2_xlong.max_m, df2_xlong.row_pct, int(df2_xlong_active(32768)));
+#endif
         std::fprintf(stderr, "[InkDFlash2] DFlash 2 drafter on: %s, %d slot(s), weights %.0f MiB + scratch %.0f MiB (GPU memory taken %.0f MiB), codebooks on the %s, %s block weights, loaded in %.2f s\n",
                      path.c_str(), df2->max_slots, (double)df2->bytes_weights / 1048576.0, (double)df2->bytes_scratch / 1048576.0,
                      (double)(vf0 > vf1 ? vf0 - vf1 : 0) / 1048576.0, df2->host_codebooks ? "host (mapped)" : "GPU", df2->var.attn == 0 ? "bf16" : (df2->var.attn == 1 && df2->var.ffn == 1 ? "Q8" : (df2->var.attn == 2 ? "4-bit groups" : (df2->var.ffn == 3 ? (df2->var.attn == 1 ? "mix Q8 + SF4" : "SF4") : "mixed"))),
@@ -2403,10 +2412,22 @@ struct InkDSpark {
 
     // DFlash 2 drafts one linear chain, so its "tree" is a path of the anchor and up to 7 drafts. The node count follows the same expected-tokens-per-cost rule
     // as the beam tree below (adaptive_moe_ratio > 0), with the chain's cumulative confidences as the prefix probabilities.
-    // Cost of one more verify row, in plain steps, at context position apos: 0 where the K/V is in VRAM (a 24 GB card or more), else about 2.2e-5 per context token
-    // (RTX 5060 Ti: 32K -> 0.7, 128K -> 1.3 measured). A step at or above 0.5 (about 25K tokens) is a plain step.
+#if defined(STRATA_INK_PASCAL_FP32)
+    bool df2_xlong_active(int apos) const {
+        // Elastic KV growth may move experts or KV to host after initialization.
+        return df2_xlong.eligible(apos, m.sm_cc, r.max_slots, m.ls_active,
+                                  m.n_host_experts != 0, r.kv_host_ctx != 0 || r.swa_in_host);
+    }
+#endif
+
+    // Mapped selector codebooks are a proxy in the stock cost policy, not
+    // proof of host KV. Preserve stock pricing outside the opt-in range.
     double df2_ctx_cost(int apos) const {
-        if (!df2 || !df2->host_codebooks) return 0.0;
+        if (!df2) return 0.0;
+#if defined(STRATA_INK_PASCAL_FP32)
+        if (df2_xlong_active(apos)) return df2_xlong.cost();
+#endif
+        if (!df2->host_codebooks) return 0.0;
         const double cost = std::min(3.0, 2.2e-5 * (double)std::max(0, apos - 2048));
 #if defined(STRATA_INK_PASCAL_FP32)
         // Mapped selector tables alone do not imply host KV. Probe the
@@ -2425,6 +2446,9 @@ struct InkDSpark {
     void draft_chain_tree_df2(int32_t anchor_tok, int apos, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio, float plain_margin, bool full_window = false,
                               strata::core::InkDf2CostV2* cost_v2 = nullptr) {
         max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));
+#if defined(STRATA_INK_PASCAL_FP32)
+        if (df2_xlong_active(apos)) max_nodes = std::min(max_nodes, df2_xlong.max_m);
+#endif
         if (df2_plain_ctx(apos)) {   // a plain step: no draft, no window (the ring keeps being fed by the ingest)
             out_tree = InkTreeSpec{};
             out_tree.M = 1;
