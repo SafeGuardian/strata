@@ -1223,6 +1223,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[inkling] volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
     }
 #endif
+    {
+        // Compile-time optimization picture: a build missing the Pascal fast paths measured
+        // 5.6x slower prefill and 2.3x slower decode on a Tesla P40 (4096-token real-code prompt),
+        // so the active set is printed once at startup instead of being discovered in benchmarks.
+#if defined(STRATA_INK_PASCAL_FP32)
+        std::fprintf(stderr, "[inkling] compile-time opts: PASCAL_FP32=on (KV-tiled prefill attention, FP32 expert GEMV)\n");
+#else
+        std::fprintf(stderr, "[inkling] compile-time opts: PASCAL_FP32=off (Pascal fast paths absent; expect much slower prefill/decode on sm_61)\n");
+#endif
+    }
     ServeConfig cfg;
     cfg.version = INKLING_VERSION;
     bool mode_serve = false, mode_bench = false, mode_selfcheck = false, mode_info = false, mode_export = false;

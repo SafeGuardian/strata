@@ -107,6 +107,10 @@ target_link_libraries(strata_inkling_cuda PUBLIC
 
 if(STRATA_INK_PASCAL_FP32)
   target_compile_definitions(strata_inkling_cuda PRIVATE STRATA_INK_PASCAL_FP32=1)
+  # The main binary prints the compile-time optimization picture at startup, so it needs the macro too.
+  target_compile_definitions(strata-inkling PRIVATE STRATA_INK_PASCAL_FP32=1)
+elseif(STRATA_INK_CUDA_ARCHS MATCHES "61")
+  message(WARNING "sm_61 target with STRATA_INK_PASCAL_FP32=OFF: Pascal fast paths (KV-tiled prefill attention, FP32 expert GEMV) are compiled out; measured 5.6x slower prefill and 2.3x slower decode on a Tesla P40. Set -DSTRATA_INK_PASCAL_FP32=ON unless you have a reason not to.")
 endif()
 target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_CUDA=1)
 target_link_libraries(strata-inkling PRIVATE strata_inkling_cuda)
