@@ -1240,7 +1240,7 @@ struct InkElasticKvSsd {
         cublasHandle_t cublas, cudaStream_t st,
         const float* d_q, const float* d_rel_table, const float* d_sinks, const float* d_gate_attn,
         void* d_pf_q, void* d_pf_k, void* d_pf_v, float* d_pf_s, void* d_pf_p, float* d_pf_ot,
-        float* d_alpha_tmp, float* d_attn_out) {
+        float* d_alpha_tmp, float* d_attn_out, bool packed_queries = false) {
         constexpr int Q_CH = 256;
         const int n_qc = (M + Q_CH - 1) / Q_CH;
         const int gv = global_visit_idx(visit);
@@ -1248,8 +1248,10 @@ struct InkElasticKvSsd {
         const float sc_qk = 0.08838834764831845f;
         const float one = 1.0f, zero = 0.0f;
 
-        if (use_fp16_pf) k_ink_pf_pack_q<true><<<dim3(kInkHeads, M), 128, 0, st>>>(d_q, d_pf_q, M);
-        else             k_ink_pf_pack_q<false><<<dim3(kInkHeads, M), 128, 0, st>>>(d_q, d_pf_q, M);
+        if (!packed_queries) {
+            if (use_fp16_pf) k_ink_pf_pack_q<true><<<dim3(kInkHeads, M), 128, 0, st>>>(d_q, d_pf_q, M);
+            else             k_ink_pf_pack_q<false><<<dim3(kInkHeads, M), 128, 0, st>>>(d_q, d_pf_q, M);
+        }
 
         // Initialize online-softmax accumulators for all Q-chunks
         for (int qc = 0; qc < n_qc; ++qc) {
@@ -1334,25 +1336,28 @@ struct InkElasticKvSsd {
                 float* l_ptr = d_pf_l_all + (size_t)qc * kInkHeads * Q_CH;
                 float* o_ptr = d_pf_o_all + (size_t)qc * kInkHeads * Q_CH * kInkHeadDim;
 
+                // Only the last tile of each query block may be partially
+                // visible. The packed K/V head stride remains the physical K_t.
+                const int keys = packed_queries ? std::min(K_t, k_sub_end - kt) : K_t;
                 INK_CUBLAS_CK(cublasGemmStridedBatchedEx(
                     cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                    K_t, C, kInkHeadDim, &sc_qk,
+                    keys, C, kInkHeadDim, &sc_qk,
                     d_pf_k, pf_dt, kInkHeadDim, (long long)K_t * kInkHeadDim,
                     reinterpret_cast<uint16_t*>(d_pf_q) + (size_t)q0 * kInkHeadDim, pf_dt, kInkHeadDim, (long long)M * kInkHeadDim,
-                    &zero, d_pf_s, CUDA_R_32F, K_t, (long long)C * K_t,
+                    &zero, d_pf_s, CUDA_R_32F, keys, (long long)C * keys,
                     kInkHeads, CUBLAS_COMPUTE_32F, pf_algo));
                 if (use_fp16_pf) {
                     k_ink_pf_softmax_tile_online<true><<<dim3(C, kInkHeads), 256, 0, st>>>(
-                        d_pf_s, d_rel_table, d_pf_p, m_ptr, l_ptr, d_alpha_tmp, q0, C, kt, K_t, p0_val, false);
+                        d_pf_s, d_rel_table, d_pf_p, m_ptr, l_ptr, d_alpha_tmp, q0, C, kt, keys, p0_val, false);
                 } else {
                     k_ink_pf_softmax_tile_online<false><<<dim3(C, kInkHeads), 256, 0, st>>>(
-                        d_pf_s, d_rel_table, d_pf_p, m_ptr, l_ptr, d_alpha_tmp, q0, C, kt, K_t, p0_val, false);
+                        d_pf_s, d_rel_table, d_pf_p, m_ptr, l_ptr, d_alpha_tmp, q0, C, kt, keys, p0_val, false);
                 }
                 INK_CUBLAS_CK(cublasGemmStridedBatchedEx(
                     cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    kInkHeadDim, C, K_t, &one,
+                    kInkHeadDim, C, keys, &one,
                     d_pf_v, pf_dt, kInkHeadDim, (long long)K_t * kInkHeadDim,
-                    d_pf_p, pf_dt, K_t, (long long)C * K_t,
+                    d_pf_p, pf_dt, keys, (long long)C * keys,
                     &zero, d_pf_ot, CUDA_R_32F, kInkHeadDim, (long long)C * kInkHeadDim,
                     kInkHeads, CUBLAS_COMPUTE_32F, pf_algo));
                 k_ink_pf_accum_tile<<<dim3(kInkHeads, C), 128, 0, st>>>(
