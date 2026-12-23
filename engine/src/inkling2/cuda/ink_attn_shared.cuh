@@ -281,8 +281,8 @@ __global__ void k_shared_selfcheck_bytes(uint8_t* k, uint8_t* v, size_t n) {
     }
 }
 
-inline bool ink_shared_selfcheck(int rg, int variant = 0, int rows = 8) {
-    if (rows < 2 || rows > 8) return false;
+inline bool ink_shared_selfcheck(int rg, int variant = 0, int rows = 8, bool plain = false) {
+    if (rows < 1 || rows > 8 || (rows == 1 && (rg != 1 || variant != 9))) return false;
     constexpr int kCap = 6000, kSp = kInkAttnMaxSplits, kTp0 = 5000;
     const int kM = rows;
     const size_t kv_n = (size_t)kCap * kInkKVHeads * kInkHeadDim, np = (size_t)kM * kInkHeads * kSp;
@@ -334,8 +334,10 @@ inline bool ink_shared_selfcheck(int rg, int variant = 0, int rows = 8) {
         }
         cudaMemset(pm[0], 0xFF, np * 4); cudaMemset(pl[0], 0xFF, np * 4); cudaMemset(po[0], 0xFF, np * kInkHeadDim * 4);
         cudaMemset(pm[1], 0x00, np * 4); cudaMemset(pl[1], 0x00, np * 4); cudaMemset(po[1], 0x00, np * kInkHeadDim * 4);
-        k_ink_flash_gqa_splitk<<<dim3(kInkKVHeads, kSp, kM), 128>>>(q, rel, sinks, kv, nullptr, 0, pos, tk, tv, anc, dep, 0, pm[0], pl[0], po[0], kM, kSp);
-        const bool launched = ink_launch_splitk_shared_raw(0, rg, q, rel, sinks, kv, 0, pos, tk, tv, anc, pm[1], pl[1], po[1], kM, kSp, variant);
+        k_ink_flash_gqa_splitk<<<dim3(kInkKVHeads, kSp, kM), 128>>>(q, rel, sinks, kv, nullptr, 0, pos,
+            plain ? nullptr : tk, plain ? nullptr : tv, plain ? nullptr : anc, plain ? nullptr : dep, 0, pm[0], pl[0], po[0], kM, kSp);
+        const bool launched = ink_launch_splitk_shared_raw(0, rg, q, rel, sinks, kv, 0, pos,
+            plain ? nullptr : tk, plain ? nullptr : tv, plain ? nullptr : anc, pm[1], pl[1], po[1], kM, kSp, variant);
         if (launched && cudaDeviceSynchronize() == cudaSuccess) {
             std::vector<float> a(np), b(np), c(np), d(np), e(np * kInkHeadDim), f(np * kInkHeadDim);
             auto read = [](std::vector<float>& dst, const float* src) {
@@ -383,7 +385,8 @@ inline const InkSharedCfg& ink_verify_shared_cfg() {
 inline bool ink_launch_splitk_shared_raw(
     cudaStream_t st, int rg, const float* q, const float* rel_table, const float* sinks, const InkKvVisitDesc& kv, int slot0, const int32_t* q_pos,
     const float* tree_k, const float* tree_v, const uint8_t* tree_anc, float* part_m, float* part_l, float* part_o, int M, int n_splits, int variant) {
-    if (rg <= 0 || kv.is_swa || M < 2) return false;
+    if (rg <= 0 || kv.is_swa || M < 1) return false;
+    if (M == 1 && (rg != 1 || variant != 9 || kv.kv_fmt != 1 || kv.host_cap)) return false;
     if (kv.kv_fmt != 1 || kv.host_cap != 0) variant &= ~8;
 #define INK_SHARED_CASE(ID, R, REG, FAR)                                                                                                       \
     case ID: {                                                                                                                    \
@@ -410,6 +413,7 @@ inline bool ink_launch_splitk_shared_raw(
         INK_SHARED_CASE(82, 2, false, false)
         INK_SHARED_CASE(83, 3, false, false)
         INK_SHARED_CASE(84, 4, false, false)
+        INK_SHARED_CASE(91, 1, true, false)
         INK_SHARED_CASE(92, 2, true, false)
         INK_SHARED_CASE(112, 2, true, true)
         INK_SHARED_CASE(113, 3, true, true)
@@ -476,6 +480,13 @@ struct InkPascalSchedule {
             const char* v = std::getenv(key);
             return v && !std::strcmp(v, "1");
         };
+        if (enabled("STRATA_INK_PASCAL_M1_FP8")) {
+            // M1 ordinary decode reads the committed KV, tree M1 reads a staged root.
+            const bool pass = ink_shared_selfcheck(1, 9, 1, true) && ink_shared_selfcheck(1, 9, 1);
+            std::fprintf(stderr, "[InkCUDA] Pascal M1 FP8 self-check=%s\n",
+                         pass ? "passed" : "failed, falling back");
+            if (pass) wide_fp8[1] = InkPascalTile{1, 9};
+        }
         init_wide();
         const bool automatic = enabled("STRATA_INK_PASCAL_ATTN_AUTO");
         const bool single = enabled("STRATA_INK_PASCAL_ONE_EXP");
