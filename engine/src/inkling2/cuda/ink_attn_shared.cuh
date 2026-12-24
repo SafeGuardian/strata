@@ -37,7 +37,7 @@ __device__ __forceinline__ float4 ink_pascal_fp8_vec(unsigned w, float scale) {
                        ink_pascal_fp8_byte(w >> 16) * scale, ink_pascal_fp8_byte(w >> 24) * scale);
 }
 
-template <int RG, bool RegisterQ = false, bool FarBias = false, bool OneExp = false, bool FastFP8 = false>
+template <int RG, bool RegisterQ = false, bool FarBias = false, bool OneExp = false, bool FastFP8 = false, bool Pipeline = false>
 __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
     const float* __restrict__ q,          // [M, 24, 128]
     const float* __restrict__ rel_table,  // [M, 24, 1025]
@@ -148,7 +148,65 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
         }
     }
 
-    for (int kp = u_beg + warp; kp < u_end; kp += 4) {
+    int kp = u_beg + warp;
+    if constexpr (Pipeline) {
+        static_assert(RegisterQ && FastFP8 && FarBias && !OneExp, "resident FP8 pipeline only");
+        // Every row must follow the same virtual warp walk. No tree, host,
+        // truncated groups or unequal split ranges in the pipelined loop.
+        bool aligned = far_split && (g + 1) * RG <= M && u_beg >= 0 &&
+                       u_end <= kv.cap_pos && (!tree_k || u_end <= tp0);
+#pragma unroll
+        for (int i = 0; i < RG; ++i)
+            aligned = aligned && sb[i] == u_beg && se[i] == u_end;
+        if (aligned && kp < u_end) {
+            const size_t stride = 4 * kInkKVHeads;
+            size_t h = ((size_t)slot0 * kv.cap_pos + kp) * kInkKVHeads + kh;
+            const unsigned* pk = reinterpret_cast<const unsigned*>(kv.k_f8) + lane;
+            const unsigned* pv = reinterpret_cast<const unsigned*>(kv.v_f8) + lane;
+            constexpr int words = kInkHeadDim / 4;
+            unsigned kw = pk[h * words], vw = pv[h * words];
+            float ks = kv.k_sc[h], vs = kv.v_sc[h];
+            // Fetch the next packed cell before decoding and attending to
+            // this one. The final cell drains through the ordinary loop.
+            for (; kp + 4 < u_end; kp += 4) {
+                h += stride;
+                const unsigned k = kw, v = vw;
+                const float sk = ks, sv = vs;
+                kw = pk[h * words];
+                vw = pv[h * words];
+                ks = kv.k_sc[h];
+                vs = kv.v_sc[h];
+                const float4 key = ink_pascal_fp8_vec(k, sk);
+                const float4 val = ink_pascal_fp8_vec(v, sv);
+#pragma unroll
+                for (int i = 0; i < RG; ++i) {
+                    float scores[3];
+#pragma unroll
+                    for (int r = 0; r < 3; ++r) {
+                        const float4 qr = rq[i][r];
+                        float t = __fmul_rn(qr.x, key.x);
+                        t = __fmaf_rn(qr.y, key.y, t);
+                        t = __fmaf_rn(qr.z, key.z, t);
+                        t = __fmaf_rn(qr.w, key.w, t);
+                        scores[r] = __fmaf_rn(warp_sum(t), scale, bias[i][r]);
+                    }
+#pragma unroll
+                    for (int r = 0; r < 3; ++r) {
+                        const float mn = fmaxf(mw[i][r], scores[r]);
+                        const float al = __expf(mw[i][r] - mn);
+                        const float p = __expf(scores[r] - mn);
+                        lw[i][r] = __fmaf_rn(lw[i][r], al, p);
+                        a[i][r][0] = __fmaf_rn(p, val.x, __fmul_rn(a[i][r][0], al));
+                        a[i][r][1] = __fmaf_rn(p, val.y, __fmul_rn(a[i][r][1], al));
+                        a[i][r][2] = __fmaf_rn(p, val.z, __fmul_rn(a[i][r][2], al));
+                        a[i][r][3] = __fmaf_rn(p, val.w, __fmul_rn(a[i][r][3], al));
+                        mw[i][r] = mn;
+                    }
+                }
+            }
+        }
+    }
+    for (; kp < u_end; kp += 4) {
         const bool from_tree = (tree_k != nullptr) && (kp >= tp0);
         float4 ck4 = make_float4(0.f, 0.f, 0.f, 0.f), cv4 = ck4;
         if (!from_tree) {
@@ -282,7 +340,7 @@ __global__ void k_shared_selfcheck_bytes(uint8_t* k, uint8_t* v, size_t n) {
 }
 
 inline bool ink_shared_selfcheck(int rg, int variant = 0, int rows = 8, bool plain = false) {
-    if (rows < 1 || rows > 8 || (rows == 1 && (rg != 1 || variant != 9))) return false;
+    if (rows < 1 || rows > 8 || (rows == 1 && (rg != 1 || (variant != 9 && variant != 27)))) return false;
     constexpr int kCap = 6000, kSp = kInkAttnMaxSplits, kTp0 = 5000;
     const int kM = rows;
     const size_t kv_n = (size_t)kCap * kInkKVHeads * kInkHeadDim, np = (size_t)kM * kInkHeads * kSp;
@@ -386,12 +444,13 @@ inline bool ink_launch_splitk_shared_raw(
     cudaStream_t st, int rg, const float* q, const float* rel_table, const float* sinks, const InkKvVisitDesc& kv, int slot0, const int32_t* q_pos,
     const float* tree_k, const float* tree_v, const uint8_t* tree_anc, float* part_m, float* part_l, float* part_o, int M, int n_splits, int variant) {
     if (rg <= 0 || kv.is_swa || M < 1) return false;
-    if (M == 1 && (rg != 1 || variant != 9 || kv.kv_fmt != 1 || kv.host_cap)) return false;
+    if (M == 1 && (rg != 1 || (variant != 9 && variant != 27) || kv.kv_fmt != 1 || kv.host_cap)) return false;
+    if (variant == 27 && (kv.kv_fmt != 1 || kv.host_cap != 0)) return false;
     if (kv.kv_fmt != 1 || kv.host_cap != 0) variant &= ~8;
 #define INK_SHARED_CASE(ID, R, REG, FAR)                                                                                                       \
     case ID: {                                                                                                                    \
         const unsigned grid = (unsigned)(kInkKVHeads * n_splits * ((M + R - 1) / R));                                            \
-        k_ink_flash_gqa_splitk_shared<R, REG, FAR, ((ID / 10) & 4) != 0, (ID >= 80)><<<grid, 128, 0, st>>>(q, rel_table, sinks, kv, slot0, q_pos, tree_k, tree_v, tree_anc, \
+        k_ink_flash_gqa_splitk_shared<R, REG, FAR, ((ID / 10) & 4) != 0, (ID >= 80), (ID >= 270)><<<grid, 128, 0, st>>>(q, rel_table, sinks, kv, slot0, q_pos, tree_k, tree_v, tree_anc, \
                                                                part_m, part_l, part_o, M, n_splits);                             \
         return true;                                                                                                             \
     }
@@ -418,6 +477,9 @@ inline bool ink_launch_splitk_shared_raw(
         INK_SHARED_CASE(112, 2, true, true)
         INK_SHARED_CASE(113, 3, true, true)
         INK_SHARED_CASE(114, 4, true, true)
+        INK_SHARED_CASE(271, 1, true, true)
+        INK_SHARED_CASE(272, 2, true, true)
+        INK_SHARED_CASE(273, 3, true, true)
         default: return false;
     }
 #undef INK_SHARED_CASE
@@ -488,6 +550,23 @@ struct InkPascalSchedule {
             if (pass) wide_fp8[1] = InkPascalTile{1, 9};
         }
         init_wide();
+        // Keep the existing checked choices on failure. Graph keys do not
+        // include live positions, so split eligibility is evaluated on device.
+        if (enabled("STRATA_INK_PASCAL_PIPE_M1")) {
+            const bool pass = ink_shared_selfcheck(1, 27, 1, true) && ink_shared_selfcheck(1, 27, 1);
+            std::fprintf(stderr, "[InkCUDA] pipeline M1 parity=%s\n", pass ? "passed" : "fallback");
+            if (pass) wide_fp8[1] = InkPascalTile{1, 27};
+        }
+        const char* pipe = std::getenv("STRATA_INK_PASCAL_PIPE_VERIFY");
+        if (pipe && (pipe[0] == '2' || pipe[0] == '3') && !pipe[1]) {
+            for (int m = 2; m <= 8; ++m) {
+                const int rows = pipe[0] == '3' && (m == 3 || m >= 5) ? 3 : 2;
+                const bool pass = ink_shared_selfcheck(rows, 27, m);
+                std::fprintf(stderr, "[InkCUDA] pipeline M=%d rows=%d parity=%s\n",
+                             m, rows, pass ? "passed" : "fallback");
+                if (pass) wide_fp8[m] = InkPascalTile{rows, 27};
+            }
+        }
         const bool automatic = enabled("STRATA_INK_PASCAL_ATTN_AUTO");
         const bool single = enabled("STRATA_INK_PASCAL_ONE_EXP");
         if (!automatic && !single) {
