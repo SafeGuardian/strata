@@ -882,6 +882,7 @@ struct InkDFlash2 {
                 }
             }
             if (ce != cudaSuccess || !draft_b1_graph) {
+                if (std::getenv("STRATA_INK_GRAPH_TRACE")) std::fprintf(stderr, "[graph-note] dflash2 draft graph: capture/instantiate failed (ce=%d) -> eager\n", (int)ce);
                 (void)cudaGetLastError();
                 if (gr) cudaGraphDestroy(gr);
                 (void)cudaGetLastError();

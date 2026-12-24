@@ -222,6 +222,12 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     StepBatch batch;
     double t_pf0 = now_s();
     const int chunk_run = std::max(1, backend->effective_chunk() > 0 ? backend->effective_chunk() : bo.chunk);
+    unsigned long long in_hash = 1469598103934665603ULL;
+    for (int hi = 0; hi < prompt_len; ++hi) {
+        const int32_t tid = !corpus_toks.empty() ? corpus_toks[(size_t)hi % corpus_toks.size()] : (100 + (hi % 1000));
+        in_hash ^= (unsigned)tid; in_hash *= 1099511628211ULL;
+    }
+    fprintf(stderr, "[bench] input-tokhash=%llx prompt=%d\n", in_hash, prompt_len);
     for (int p0 = 0; p0 < prompt_len; p0 += chunk_run) {
         int len = std::min(chunk_run, prompt_len - p0);
         batch.clear();
@@ -248,9 +254,51 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         next_tok[s] = best;
     }
 
+    if (const char* ms = std::getenv("STRATA_INK_BENCH_MSWEEP"); ms && ms[0] == '1' && use_dspark && P == 1) {
+        // Cost model sweep: one prefill, then decode gen_len tokens per forced width, restoring the shared checkpoint between widths.
+        if (!backend->supports_shared_checkpoint() || !backend->save_shared_checkpoint(0, prompt_len)) {
+            fprintf(stderr, "[msweep] shared checkpoint unavailable\n");
+        } else {
+            printf("[msweep] prompt=%d gen=%d ckpt saved, sweeping forced M\n", prompt_len, gen_len);
+            for (int m = 1; m <= 8; ++m) {
+                if (m >= 2) { char mb[2] = { char('0' + m), 0 }; setenv("STRATA_INK_DRAFT_FORCE_M", mb, 1); }
+                else unsetenv("STRATA_INK_DRAFT_FORCE_M");
+                if (!backend->restore_shared_checkpoint(0, prompt_len)) { printf("[msweep] M%d restore failed\n", m); continue; }
+                double t0 = now_s();
+                int cur_pos = prompt_len, gen = 0, cyc = 0, dr = 0, em = 0, fb = 0;
+                int32_t ntok = next_tok[0];
+                while (gen < gen_len && cur_pos < eff_ctx) {
+                    const int rem = std::min(gen_len - gen, eff_ctx - cur_pos);
+                    if (m >= 2 && rem >= 2 && cur_pos + 12 < eff_ctx) {
+                        int32_t emitted[32]{}; int drafted = 0;
+                        const int n_emit = backend->dspark_spec_step_greedy(0, ntok, cur_pos, rem, emitted, &drafted, err);
+                        if (n_emit > 0) {
+                            ++cyc; dr += drafted; em += n_emit;
+                            ntok = emitted[n_emit - 1]; cur_pos += n_emit; gen += n_emit;
+                            continue;
+                        }
+                    }
+                    batch.clear(); batch.capture_taps = true;
+                    batch.push(0, cur_pos++, ntok, true);
+                    if (!backend->forward_batch(batch, logits.data(), nullptr, err)) break;
+                    int32_t best = 0;
+                    for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
+                    ntok = best; ++gen; ++fb;
+                }
+                double dt = now_s() - t0;
+                printf("[msweep] M%d: decode=%.2f tps wall=%.2fs gen=%d cycles=%d drafted=%d emitted=%d fallback=%d emit_per_cycle=%.2f ms_per_cycle=%.2f\n",
+                       m, gen / std::max(dt, 1e-9), dt, gen, cyc, dr, em, fb,
+                       cyc ? double(em) / cyc : 0.0, cyc ? dt * 1000.0 / cyc : dt * 1000.0 / std::max(1, gen));
+                fflush(stdout);
+            }
+            unsetenv("STRATA_INK_DRAFT_FORCE_M");
+            return 0;
+        }
+    }
     double t_dec0 = now_s();
     int total_gen = 0;
     long st_cycles = 0, st_drafted = 0, st_emitted = 0, st_fallback = 0;
+    unsigned long long tok_hash = 1469598103934665603ULL;   // FNV-1a of generated ids (run identity)
     const char* df2_hist_env = std::getenv("STRATA_INK_DF2_HIST");
     const bool df2_hist = df2_hist_env && std::strcmp(df2_hist_env, "1") == 0;
     long verify_m[10]{};
@@ -261,14 +309,21 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             if (rem >= 2 && cur_pos + 12 < eff_ctx) {
                 int32_t emitted[32]{};
                 int drafted = 0;
+                static const bool cyc_trace = std::getenv("STRATA_INK_CYC_TRACE") != nullptr;
+                const double cyc_t0 = cyc_trace ? now_s() : 0.0;
                 const int n_emit = backend->dspark_spec_step_greedy(
                     0, next_tok[0], cur_pos, rem, emitted, &drafted, err);
+                if (cyc_trace) {
+                    std::fprintf(stderr, "[cyc-trace] pos=%d ms=%.2f drafted=%d emit=%d\n",
+                                 cur_pos, (now_s() - cyc_t0) * 1000.0, drafted, n_emit);
+                }
                 if (n_emit < 0) { fprintf(stderr, "bench spec err: %s\n", err.c_str()); return 1; }
                 if (n_emit > 0) {
                     if (df2_hist) ++verify_m[std::min(9, std::max(1, drafted + 1))];
                     ++st_cycles;
                     st_drafted += drafted;
                     st_emitted += n_emit;
+                    for (int ei = 0; ei < n_emit; ++ei) { tok_hash ^= (unsigned)emitted[ei]; tok_hash *= 1099511628211ULL; }
                     next_tok[0] = emitted[n_emit - 1];
                     cur_pos += n_emit;
                     total_gen += n_emit;
@@ -285,6 +340,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             int32_t best = 0;
             for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
             next_tok[0] = best;
+            tok_hash ^= (unsigned)best; tok_hash *= 1099511628211ULL;
             ++total_gen;
             ++st_fallback;
         }
@@ -401,6 +457,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
            backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
     if (st_cycles + st_fallback > 0) {
+        printf("[bench-stats] tokhash=%llx\n", tok_hash);
         printf("[bench-stats] spec_cycles=%ld drafted=%ld emitted=%ld fallback=%ld acc_per_draft=%.3f emit_per_cycle=%.2f\n",
                st_cycles, st_drafted, st_emitted, st_fallback,
                st_drafted ? (double)(st_emitted - st_cycles) / (double)st_drafted : 0.0,
