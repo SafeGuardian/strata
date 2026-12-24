@@ -408,8 +408,12 @@ inline bool ink_launch_splitk_shared_raw(
         INK_SHARED_CASE(52, 2, true, false)
         INK_SHARED_CASE(72, 2, true, true)
         INK_SHARED_CASE(82, 2, false, false)
+        INK_SHARED_CASE(83, 3, false, false)
+        INK_SHARED_CASE(84, 4, false, false)
         INK_SHARED_CASE(92, 2, true, false)
         INK_SHARED_CASE(112, 2, true, true)
+        INK_SHARED_CASE(113, 3, true, true)
+        INK_SHARED_CASE(114, 4, true, true)
         default: return false;
     }
 #undef INK_SHARED_CASE
@@ -440,12 +444,39 @@ inline InkPascalTile ink_pascal_tile_init() {
 // current context length into a graph that may serve another request.
 struct InkPascalSchedule {
     InkPascalTile by_m[9]{};
+    InkPascalTile wide_fp8[9]{};
+
+    InkPascalTile pick(int m, const InkKvVisitDesc& kv) const {
+        if (wide_fp8[m].rows && !kv.is_swa && kv.kv_fmt == 1 && !kv.host_cap)
+            return wide_fp8[m];
+        return by_m[m];
+    }
+
+    // M is part of the graph key. Never specialize a graph on live position.
+    // 3+3 for M6 avoids the idle fourth row in the second 4-row group.
+    void init_wide() {
+        const char* e = std::getenv("STRATA_INK_PASCAL_VERIFY_GROUP");
+        if (!e || (e[0] != '3' && e[0] != '4') || e[1]) return;
+        const int limit = e[0] - '0';
+        const char* bias = std::getenv("STRATA_INK_PASCAL_LONG_ATTN");
+        const int variant = bias && !std::strcmp(bias, "1") ? 11 : 8;
+        for (int m = 3; m <= 8; ++m) {
+            const int rows = (limit == 4 && (m == 4 || m >= 7)) ? 4 : 3;
+            // Keep the existing two-row path when grouping saves no reads.
+            if ((m + rows - 1) / rows >= (m + 1) / 2) continue;
+            const bool pass = ink_shared_selfcheck(rows, variant, m);
+            std::fprintf(stderr, "[InkCUDA] verify FP8 M=%d group=%d variant=%d parity=%s\n",
+                         m, rows, variant, pass ? "passed" : "fallback");
+            if (pass) wide_fp8[m] = InkPascalTile{rows, variant};
+        }
+    }
 
     void init() {
         const auto enabled = [](const char* key) {
             const char* v = std::getenv(key);
             return v && !std::strcmp(v, "1");
         };
+        init_wide();
         const bool automatic = enabled("STRATA_INK_PASCAL_ATTN_AUTO");
         const bool single = enabled("STRATA_INK_PASCAL_ONE_EXP");
         if (!automatic && !single) {

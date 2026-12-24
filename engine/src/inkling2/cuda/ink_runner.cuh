@@ -2955,6 +2955,8 @@ struct InkCudaModel {
 // ============================================================================
 struct InkCudaRunner {
     InkPascalSchedule pascal_schedule{};
+    bool pascal_pf_repack_once = false;
+    bool pascal_pf_short_tail = false;
     InkCudaModel& m;
     cudaStream_t st = nullptr;
     cublasHandle_t cublas = nullptr;
@@ -3442,6 +3444,16 @@ struct InkCudaRunner {
         INK_CK(cudaSetDevice(m.primary_gpu));
         pascal_schedule = {};
         if (m.sm_cc == 61 && !m.ls_active) pascal_schedule.init();
+        auto pf_opt_in = [](const char* key) {
+            const char* e = std::getenv(key);
+            return e && e[0] == '1' && e[1] == 0;
+        };
+        const bool pf61 = m.sm_cc == 61 && !m.ls_active && pascal_pf_attn(m.sm_cc);
+        pascal_pf_repack_once = pf61 && pf_opt_in("STRATA_INK_PASCAL_PF_PACK_ONCE");
+        pascal_pf_short_tail = pf61 && pf_opt_in("STRATA_INK_PASCAL_PF_SHORT_TAIL");
+        if (pascal_pf_repack_once || pascal_pf_short_tail)
+            std::fprintf(stderr, "[InkCUDA] Pascal prefill pack_once=%d short_tail=%d\n",
+                         int(pascal_pf_repack_once), int(pascal_pf_short_tail));
         (void)ink_verify_shared_cfg();   // STRATA_INK_VERIFY_SHARED_KV: read the switch and run its start-up check here, outside any graph capture
         {
             const char* replay = std::getenv("STRATA_SPEC_CHECK_REPLAY");
@@ -6074,7 +6086,7 @@ struct InkCudaRunner {
                 } else {
                     // opt-in (STRATA_INK_VERIFY_SHARED_KV, off by default; LCTX, f-lctx 1cb531beb): a global-visit verify step reads each KV cell once for a group of rows; bit-identical partials
                     const auto pascal_tile = mode == 2 && M >= 2 && M <= 8
-                        ? pascal_schedule.by_m[M] : InkPascalTile{};
+                        ? pascal_schedule.pick(M, kv_desc[visit]) : InkPascalTile{};
                     const bool tiled = pascal_tile.rows &&
                         ink_launch_splitk_shared_raw(st, pascal_tile.rows, d_q, d_rel_table, d_sinks, kv_desc[visit],
                             slot0, d_pos, d_k, d_v, d_tree_anc, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp, pascal_tile.variant);
@@ -6131,7 +6143,9 @@ struct InkCudaRunner {
                 k_ink_flash_pf_mma<<<dim3((M + 63) / 64, kInkHeads), 128, 0, st>>>(
                     d_q, kv_desc[visit], d_rel_table, d_sinks, d_gate_attn,
                     slot0, p0_val, M, is_swa, d_attn_out);
-            } else if (mode == 0 && (M >= 128 || t2_attn) && (cur_cc >= 70 || cur_cc == 60 || pascal_pf_attn(cur_cc)) && ensure_pf_attn(kInkPfKvTile)) {
+            } else if (mode == 0 && (M >= 128 || t2_attn ||
+                       (pascal_pf_short_tail && !is_swa && M >= 32 && p0_val >= 8192 &&
+                        !kv_desc[visit].host_cap)) && (cur_cc >= 70 || cur_cc == 60 || pascal_pf_attn(cur_cc)) && ensure_pf_attn(kInkPfKvTile)) {
                 // O(1)-VRAM KV-Tiled Online-Softmax Tensor Core Prefill Attention (fixed <= ~114 MiB even at 256K+ ctx!)
                 const bool use_fp16_pf = (cur_cc < 80);
                 const cudaDataType_t pf_dt = use_fp16_pf ? CUDA_R_16F : CUDA_R_16BF;
@@ -6180,13 +6194,20 @@ struct InkCudaRunner {
                 } else {
                     // Long-context KV-Tiled Online-Softmax TC Attention (K_len > 2048 -> O(1) 114 MiB VRAM forever!)
                     float* d_alpha_tmp = d_ctrl_gain;  // [max_batch * 2304] >> 24 * 256 floats!
-                    if (!is_swa && elastic_kv.enabled && elastic_kv.ensure_pf_multi_qc((M + Q_CH - 1) / Q_CH)) {
+                    // Pack each global tile once for all query blocks. Keep SWA,
+                    // host tails and SSD on their existing paths. Workspace is
+                    // bounded by M and released with the runner, never by context.
+                    const bool pack_once = pascal_pf_repack_once && !is_swa && !t2_attn &&
+                                           M > Q_CH && !kv_desc[visit].host_cap;
+                    if (pack_once && !elastic_kv.enabled) elastic_kv.primary_gpu = m.primary_gpu;
+                    if (!is_swa && (elastic_kv.enabled || pack_once) &&
+                        elastic_kv.ensure_pf_multi_qc((M + Q_CH - 1) / Q_CH)) {
                         elastic_kv.run_global_prefill_attn_3tier(
                             visit, kv_desc[visit], slot0, p0_val, M,
                             use_fp16_pf, pf_dt, pf_algo, cublas, st,
                             d_q, d_rel_table, d_sinks, d_gate_attn,
                             d_pf_q, d_pf_k, d_pf_v, d_pf_s, d_pf_p, d_pf_ot,
-                            d_alpha_tmp, d_attn_out);
+                            d_alpha_tmp, d_attn_out, pack_once);
                     } else {
                         for (int q0 = 0; q0 < M; q0 += Q_CH) {
                             const int C = std::min(Q_CH, M - q0);

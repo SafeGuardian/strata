@@ -2383,6 +2383,7 @@ struct InkDSpark {
                     }
                 }
                 if (ce != cudaSuccess || !draft_graph) {
+                    if (std::getenv("STRATA_INK_GRAPH_TRACE")) std::fprintf(stderr, "[graph-note] dspark draft graph: capture/instantiate failed (ce=%d) -> eager for process lifetime\n", (int)ce);
                     (void)cudaGetLastError();
                     if (draft_graph) { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
                     r.use_cuda_graph = false;
@@ -2449,7 +2450,12 @@ struct InkDSpark {
 #if defined(STRATA_INK_PASCAL_FP32)
         if (df2_xlong_active(apos)) max_nodes = std::min(max_nodes, df2_xlong.max_m);
 #endif
+        static const bool draft_trace = [] { const char* e = std::getenv("STRATA_INK_DRAFT_TRACE"); return e && e[0] == '1' && !e[1]; }();
         if (df2_plain_ctx(apos)) {   // a plain step: no draft, no window (the ring keeps being fed by the ingest)
+            if (draft_trace) {
+                static thread_local int trace_np = 0;
+                if (trace_np < 32) { ++trace_np; std::fprintf(stderr, "[draft-trace] n=%d apos=%d PLAIN cost=%.4f\n", trace_np, apos, df2_ctx_cost(apos)); }
+            }
             out_tree = InkTreeSpec{};
             out_tree.M = 1;
             out_tree.tok[0] = anchor_tok;
@@ -2503,6 +2509,10 @@ struct InkDSpark {
             last_pred_etok = pref_p[want - 1];
             last_m = want;
         }
+        if (const char* fm = std::getenv("STRATA_INK_DRAFT_FORCE_M"); fm && fm[0] >= '2' && fm[0] <= '8' && !fm[1]) {
+            want = std::min(std::min(max_nodes, 8), fm[0] - '0');
+            last_m = want;
+        }
         out_tree = InkTreeSpec{};
         for (int i = 0; i < want; ++i) {
             const int nid = out_tree.M++;
@@ -2514,6 +2524,16 @@ struct InkDSpark {
         // the log-probability of the chain to its end: the 2-block chain (fast mode, depth 7) asks for exp(it) >= 0.55
         last_deepest_logp = 0.0f;
         for (int i = 0; i + 1 < want; ++i) last_deepest_logp += std::log(std::max(1e-9f, conf[i]));
+        if (draft_trace) {
+            static thread_local int trace_n = 0;
+            if (trace_n < 32) {
+                ++trace_n;
+                std::fprintf(stderr, "[draft-trace] n=%d apos=%d M=%d cost=%.4f ids=%d,%d,%d,%d,%d,%d,%d conf=%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                    trace_n, apos, want, ctx_row_cost,
+                    (int)ids[0], (int)ids[1], (int)ids[2], (int)ids[3], (int)ids[4], (int)ids[5], (int)ids[6],
+                    conf[0], conf[1], conf[2], conf[3], conf[4], conf[5], conf[6]);
+            }
+        }
         out_tree.build();
     }
 
