@@ -2425,6 +2425,20 @@ struct InkDSpark {
     double df2_ctx_cost(int apos) const {
         if (!df2) return 0.0;
 #if defined(STRATA_INK_PASCAL_FP32)
+        // Change pricing only. Never relocate the selector tables or bypass
+        // a real host tail. Recheck after elastic growth on every decision.
+        static const bool resident_cost = [] {
+            const char* e = std::getenv("STRATA_INK_PASCAL_DF2_RESIDENT_COST");
+            return e && e[0] == '1' && !e[1];
+        }();
+        if (resident_cost && m.sm_cc == 61 && !m.ls_active && r.max_slots == 1 &&
+            !m.n_host_experts && !r.kv_host_ctx && !r.swa_in_host) {
+            static const int seen = std::fprintf(stderr,
+                "[InkCUDA] lab dispatch DF2_RESIDENT_COST=1 host_codebooks=%d cost=0\n",
+                int(df2->host_codebooks));
+            (void)seen;
+            return 0.0;
+        }
         if (df2_xlong_active(apos)) return df2_xlong.cost();
 #endif
         if (!df2->host_codebooks) return 0.0;

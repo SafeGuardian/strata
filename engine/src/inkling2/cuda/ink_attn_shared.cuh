@@ -37,8 +37,8 @@ __device__ __forceinline__ float4 ink_pascal_fp8_vec(unsigned w, float scale) {
                        ink_pascal_fp8_byte(w >> 16) * scale, ink_pascal_fp8_byte(w >> 24) * scale);
 }
 
-template <int RG, bool RegisterQ = false, bool FarBias = false, bool OneExp = false, bool FastFP8 = false, bool Pipeline = false>
-__global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
+template <int RG, bool RegisterQ = false, bool FarBias = false, bool OneExp = false, bool FastFP8 = false, bool Pipeline = false, int Depth = 0>
+__device__ __forceinline__ void ink_shared_partition(
     const float* __restrict__ q,          // [M, 24, 128]
     const float* __restrict__ rel_table,  // [M, 24, 1025]
     const float* __restrict__ sinks,      // [M, 24]
@@ -52,13 +52,15 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
     float* __restrict__ part_l,           // [M, 24, n_splits]
     float* __restrict__ part_o,           // [M, 24, n_splits, 128]
     int M,
-    int n_splits) {
+    int n_splits, int lab, int linear) {
     // 1-D grid with the row group FASTEST: the CTAs that read the same keys (one per row group) are launched next to each other, so they run in step and the L2 serves
     // the later ones (the old kernel's row index is the slowest, so its rows run one after the other and every row re-reads the KV from VRAM or over PCIe)
     const int n_groups = (M + RG - 1) / RG;
-    const int g  = blockIdx.x % n_groups;
-    const int kh = (blockIdx.x / n_groups) % kInkKVHeads;
-    const int sp = blockIdx.x / (n_groups * kInkKVHeads);
+    const int g = linear % n_groups;
+    const int tile = linear / n_groups;
+    const bool heads_outer = Depth && (lab & 4);
+    const int kh = heads_outer ? tile / n_splits : tile % kInkKVHeads;
+    const int sp = heads_outer ? tile % n_splits : tile / kInkKVHeads;
     if (sp >= n_splits) return;
 
     const int tid  = threadIdx.x;
@@ -164,18 +166,55 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
             const unsigned* pk = reinterpret_cast<const unsigned*>(kv.k_f8) + lane;
             const unsigned* pv = reinterpret_cast<const unsigned*>(kv.v_f8) + lane;
             constexpr int words = kInkHeadDim / 4;
-            unsigned kw = pk[h * words], vw = pv[h * words];
-            float ks = kv.k_sc[h], vs = kv.v_sc[h];
-            // Fetch the next packed cell before decoding and attending to
-            // this one. The final cell drains through the ordinary loop.
+            // Depth zero keeps the PR15 fast path. Lab bits 0/1 select
+            // warp-local K,V interleave and aligned 64-bit loads.
+            struct Cell { unsigned k, v; float ks, vs; };
+            __shared__ uint2 pairs[Depth ? 128 : 1];
+            auto fetch = [&](size_t idx) {
+                unsigned k, v;
+                if (Depth && (lab & 2) &&
+                    !((reinterpret_cast<uintptr_t>(kv.k_f8) | reinterpret_cast<uintptr_t>(kv.v_f8)) & 7)) {
+                    const auto* key = reinterpret_cast<const uint2*>(kv.k_f8) + idx * (words/2);
+                    const auto* val = reinterpret_cast<const uint2*>(kv.v_f8) + idx * (words/2);
+                    const uint2 p = lane < 16 ? key[lane] : val[lane-16];
+                    const unsigned k0 = __shfl_sync(0xffffffffu, p.x, lane/2);
+                    const unsigned k1 = __shfl_sync(0xffffffffu, p.y, lane/2);
+                    const unsigned v0 = __shfl_sync(0xffffffffu, p.x, 16+lane/2);
+                    const unsigned v1 = __shfl_sync(0xffffffffu, p.y, 16+lane/2);
+                    k = lane & 1 ? k1 : k0;
+                    v = lane & 1 ? v1 : v0;
+                } else {
+                    k = pk[idx * words];
+                    v = pv[idx * words];
+                }
+                if (Depth && (lab & 1)) {
+                    // Transpose two 128-byte planes into adjacent K/V pairs.
+                    // Producer lanes own even/odd pairs, consumers own a word.
+                    const int src = ((lane & 15) << 1) | (lane >> 4);
+                    pairs[warp*32 + src] = make_uint2(__shfl_sync(0xffffffffu,k,src),
+                                                      __shfl_sync(0xffffffffu,v,src));
+                    __syncwarp();
+                    const uint2 cell = pairs[tid];
+                    __syncwarp();
+                    k = cell.x;
+                    v = cell.y;
+                }
+                return Cell{k, v, kv.k_sc[idx], kv.v_sc[idx]};
+            };
+            constexpr int D = Depth ? Depth : 1;
+            Cell pending[D]{};
+#pragma unroll
+            for (int j = 0; j < D; ++j)
+                if (kp + j*4 < u_end) pending[j] = fetch(h + j*stride);
+            // Keep the final cell on the existing tail path. No speculative
+            // loads over a split boundary or into the uncommitted tree.
             for (; kp + 4 < u_end; kp += 4) {
+                const unsigned k = pending[0].k, v = pending[0].v;
+                const float sk = pending[0].ks, sv = pending[0].vs;
+#pragma unroll
+                for (int j = 1; j < D; ++j) pending[j-1] = pending[j];
+                if (kp + D*4 < u_end) pending[D-1] = fetch(h + D*stride);
                 h += stride;
-                const unsigned k = kw, v = vw;
-                const float sk = ks, sv = vs;
-                kw = pk[h * words];
-                vw = pv[h * words];
-                ks = kv.k_sc[h];
-                vs = kv.v_sc[h];
                 const float4 key = ink_pascal_fp8_vec(k, sk);
                 const float4 val = ink_pascal_fp8_vec(v, sv);
 #pragma unroll
@@ -305,6 +344,34 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
     }
 }
 
+template <int RG, bool RegisterQ = false, bool FarBias = false, bool OneExp = false, bool FastFP8 = false, bool Pipeline = false, int Depth = 0>
+__global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_shared(
+    const float* __restrict__ q,          // [M, 24, 128]
+    const float* __restrict__ rel_table,  // [M, 24, 1025]
+    const float* __restrict__ sinks,      // [M, 24]
+    InkKvVisitDesc kv,
+    int slot0,
+    const int32_t* __restrict__ q_pos,    // [M]
+    const float* __restrict__ tree_k,     // [M, 8, 128] optional
+    const float* __restrict__ tree_v,     // [M, 8, 128] optional
+    const uint8_t* __restrict__ tree_anc, // [M, 16]
+    float* __restrict__ part_m,           // [M, 24, n_splits]
+    float* __restrict__ part_l,           // [M, 24, n_splits]
+    float* __restrict__ part_o,           // [M, 24, n_splits, 128]
+    int M,
+    int n_splits, int lab = 0) {
+    // Folding changes physical concurrency only. Partition boundaries,
+    // output indices and the subsequent floating point merge stay fixed.
+    const int count = ((M + RG - 1) / RG) * kInkKVHeads * n_splits;
+    for (int t = blockIdx.x; ; t += gridDim.x) {
+        ink_shared_partition<RG,RegisterQ,FarBias,OneExp,FastFP8,Pipeline,Depth>(
+            q, rel_table, sinks, kv, slot0, q_pos, tree_k, tree_v, tree_anc,
+            part_m, part_l, part_o, M, n_splits, lab, t);
+        if (!Depth || t + gridDim.x >= count) break;
+        __syncthreads();
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 // Switch, dispatch and start-up self check.
 //
@@ -340,7 +407,7 @@ __global__ void k_shared_selfcheck_bytes(uint8_t* k, uint8_t* v, size_t n) {
 }
 
 inline bool ink_shared_selfcheck(int rg, int variant = 0, int rows = 8, bool plain = false) {
-    if (rows < 1 || rows > 8 || (rows == 1 && (rg != 1 || (variant != 9 && variant != 27)))) return false;
+    if (rows < 1 || rows > 8 || (rows == 1 && (rg != 1 || (variant != 9 && (variant & 255) != 27)))) return false;
     constexpr int kCap = 6000, kSp = kInkAttnMaxSplits, kTp0 = 5000;
     const int kM = rows;
     const size_t kv_n = (size_t)kCap * kInkKVHeads * kInkHeadDim, np = (size_t)kM * kInkHeads * kSp;
@@ -444,8 +511,27 @@ inline bool ink_launch_splitk_shared_raw(
     cudaStream_t st, int rg, const float* q, const float* rel_table, const float* sinks, const InkKvVisitDesc& kv, int slot0, const int32_t* q_pos,
     const float* tree_k, const float* tree_v, const uint8_t* tree_anc, float* part_m, float* part_l, float* part_o, int M, int n_splits, int variant) {
     if (rg <= 0 || kv.is_swa || M < 1) return false;
-    if (M == 1 && (rg != 1 || (variant != 9 && variant != 27) || kv.kv_fmt != 1 || kv.host_cap)) return false;
+    if (M == 1 && (rg != 1 || (variant != 9 && (variant & 255) != 27) || kv.kv_fmt != 1 || kv.host_cap)) return false;
+    const int lab = variant >> 8;
+    variant &= 255;
     if (variant == 27 && (kv.kv_fmt != 1 || kv.host_cap != 0)) return false;
+    if (lab) {
+        if (variant != 27 || rg < 1 || rg > 3 || n_splits < 1) return false;
+        const int fold = 1 << ((lab >> 3) & 3);
+        const int count = ((M + rg - 1) / rg) * kInkKVHeads * n_splits;
+        const int grid = (count + fold - 1) / fold;
+#define INK_PIPE_LAB(R,D) case 10*(R)+(D): \
+        k_ink_flash_gqa_splitk_shared<R,true,true,false,true,true,D><<<grid,128,0,st>>>( \
+            q, rel_table, sinks, kv, slot0, q_pos, tree_k, tree_v, tree_anc, \
+            part_m, part_l, part_o, M, n_splits, lab); return true
+        switch (10*rg + (lab >> 5)) {
+            INK_PIPE_LAB(1,1); INK_PIPE_LAB(1,2); INK_PIPE_LAB(1,4);
+            INK_PIPE_LAB(2,1); INK_PIPE_LAB(2,2); INK_PIPE_LAB(2,4);
+            INK_PIPE_LAB(3,1); INK_PIPE_LAB(3,2); INK_PIPE_LAB(3,4);
+            default: return false;
+        }
+#undef INK_PIPE_LAB
+    }
     if (kv.kv_fmt != 1 || kv.host_cap != 0) variant &= ~8;
 #define INK_SHARED_CASE(ID, R, REG, FAR)                                                                                                       \
     case ID: {                                                                                                                    \
@@ -565,6 +651,29 @@ struct InkPascalSchedule {
                 std::fprintf(stderr, "[InkCUDA] pipeline M=%d rows=%d parity=%s\n",
                              m, rows, pass ? "passed" : "fallback");
                 if (pass) wide_fp8[m] = InkPascalTile{rows, 27};
+            }
+        }
+        // A lab request implies PIPE_M1. Verify widths remain opt-in.
+        auto width = [](const char* key) {
+            const char* v = std::getenv(key);
+            return v && !std::strcmp(v,"4") ? 4 : v && !std::strcmp(v,"2") ? 2 : 1;
+        };
+        const int depth = width("STRATA_INK_PASCAL_PIPE_DEPTH");
+        const int fold = width("STRATA_INK_PASCAL_SPLIT_FOLD");
+        const int flags = int(enabled("STRATA_INK_PASCAL_KV_LAYOUT")) |
+            (int(enabled("STRATA_INK_PASCAL_VEC_LOAD")) << 1) |
+            (int(enabled("STRATA_INK_PASCAL_L2_REUSE")) << 2) |
+            ((fold == 4 ? 2 : fold == 2 ? 1 : 0) << 3);
+        if (flags || depth > 1) {
+            const int v = 27 | ((flags | (depth << 5)) << 8);
+            for (int m = 1; m <= 8; ++m) {
+                if (m > 1 && wide_fp8[m].variant != 27) continue;
+                const int rows = m == 1 ? 1 : wide_fp8[m].rows;
+                const bool pass = (m != 1 || ink_shared_selfcheck(rows,v,m,true)) &&
+                    ink_shared_selfcheck(rows,v,m);
+                std::fprintf(stderr, "[InkCUDA] lab M=%d RG=%d depth=%d fold=%d flags=%d parity=%s\n",
+                             m, rows, depth, fold, flags, pass ? "passed" : "fallback");
+                if (pass) wide_fp8[m] = InkPascalTile{rows,v};
             }
         }
         const bool automatic = enabled("STRATA_INK_PASCAL_ATTN_AUTO");

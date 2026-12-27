@@ -3,6 +3,7 @@
 #pragma once
 #include "ink_kernels.cuh"
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 
 namespace strata::ink::pascal_dense {
@@ -12,11 +13,102 @@ inline bool enabled(const char* name) {
     return value && std::strcmp(value, "1") == 0;
 }
 
+__global__ void __launch_bounds__(1024) head_reduce(const float* __restrict__ logits, int V, int32_t* __restrict__ out) {
+    __shared__ float sv[32];
+    __shared__ int32_t si[32];
+    const float* lg = logits + (size_t)blockIdx.x * V;
+    float bv = -3.0e38f;
+    int32_t bi = 0;
+    for (int i = threadIdx.x; i < V; i += 1024) {
+        float v = lg[i];
+        if (v > bv) { bv = v; bi = i; }
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        bv = sv[threadIdx.x];
+        bi = si[threadIdx.x];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float v = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int i = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+        }
+        if (!threadIdx.x) out[blockIdx.x] = bi;
+    }
+}
+
+// Preserve the 256-thread RMS reduction and Q8_1 group ordering.
+// Sink and ShortConv still consume the unquantized normalized tensor.
+__global__ void __launch_bounds__(256) norm_q8(const float* x, const float* w,
+        float* out_f32, InkQ8_1_G64* packed) {
+    constexpr int D = kInkHidden;
+    const int m = blockIdx.x;
+    __shared__ float4 row[D/4];
+    const int tid = threadIdx.x;
+    const int D4 = D >> 2;
+    __shared__ float sh[32];
+    const float4* xp4 = reinterpret_cast<const float4*>(x + (size_t)m * D);
+    float ss = 0.0f;
+    for (int i = tid; i < D4; i += 256) {
+        const float4 v = xp4[i];
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    ss = block_sum(ss, sh);
+    const float inv = rsqrtf(ss / (float)D + kInkRmsEps);
+    float4* df4 = out_f32 ? reinterpret_cast<float4*>(out_f32 + (size_t)m * D) : nullptr;
+    const float4* w4 = w ? reinterpret_cast<const float4*>(w) : nullptr;
+    for (int i = tid; i < D4; i += 256) {
+        const float4 v = xp4[i];
+        const float4 wv = w4 ? w4[i] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        row[i] = df4[i] = make_float4(v.x*inv*wv.x, v.y*inv*wv.y, v.z*inv*wv.z, v.w*inv*wv.w);
+    }
+    __syncthreads();
+    const int lane = tid & 31;
+    for (int g = tid >> 5; g < D/64; g += 8) {
+        const int w = m * (D/64) + g;
+        const float* xb = reinterpret_cast<const float*>(row) + g * 64;
+        const float v0 = xb[2 * lane];
+        const float v1 = xb[2 * lane + 1];
+        float am = warp_max(fmaxf(fabsf(v0), fabsf(v1)));
+        const float d = am * (1.0f / 127.0f);
+        const float qinv = d > 0.0f ? (127.0f / am) : 0.0f;
+        int q0 = max(-127, min(127, __float2int_rn(v0 * qinv)));
+        int q1 = max(-127, min(127, __float2int_rn(v1 * qinv)));
+        int s = q0 + q1;
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, o);
+        InkQ8_1_G64& dst = packed[w];
+        dst.qs[2 * lane]     = (int8_t)q0;
+        dst.qs[2 * lane + 1] = (int8_t)q1;
+        if (lane == 0) {
+            dst.d = d;
+            dst.s = d * (float)s;
+        }
+    }
+}
+
 // A half warp owns one row as in k_ink_gemv_multi_bf16<1>. 2304 is
 // divisible by 128, so dropping tile boundaries preserves lane order.
 // Re-read X through the read-only cache instead of staging it per CTA.
-template<bool FP16>
-__global__ void __launch_bounds__(128) direct_m1(InkMultiProj mp, const float* __restrict__ X, int K) {
+template<bool FP16, bool Pipe = false, bool Loader = false>
+__global__ void __launch_bounds__(Loader ? 160 : 128) direct_m1(InkMultiProj mp, const float* __restrict__ X, int K) {
+    // A fifth warp owns activation loads. All threads reach the barrier
+    // before out-of-range projection rows can exit.
+    __shared__ float4 tile[Loader ? 3072 / 4 : 1];
+    if constexpr (Loader) {
+        if (threadIdx.x >= 128)
+            for (int j = threadIdx.x - 128; j < K / 4; j += 32)
+                tile[j] = reinterpret_cast<const float4*>(X)[j];
+        __syncthreads();
+        if (threadIdx.x >= 128) return;
+    }
     const int lane = threadIdx.x & 15;
     const int row = blockIdx.x * 8 + (threadIdx.x >> 4);
     const uint8_t* w;
@@ -26,11 +118,14 @@ __global__ void __launch_bounds__(128) direct_m1(InkMultiProj mp, const float* _
     const auto* weights = reinterpret_cast<const uint4*>(w) + (size_t)local * (K / 8);
     const auto* x = reinterpret_cast<const float4*>(X);
     float v = 0.f;
+    uint4 ahead{};
+    if constexpr (Pipe) if (lane < K / 8) ahead = weights[lane];
     #pragma unroll 2
     for (int i = lane; i < K / 8; i += 16) {
-        const uint4 a = weights[i];
-        const float4 b = __ldg(x + 2 * i);
-        const float4 c = __ldg(x + 2 * i + 1);
+        const uint4 a = Pipe ? ahead : weights[i];
+        if constexpr (Pipe) if (i + 16 < K / 8) ahead = weights[i + 16];
+        const float4 b = Loader ? tile[2*i] : __ldg(x + 2 * i);
+        const float4 c = Loader ? tile[2*i+1] : __ldg(x + 2 * i + 1);
         float2 p, q, r, s;
         if constexpr (FP16) {
             p = __half22float2(*reinterpret_cast<const __half2*>(&a.x));
@@ -166,6 +261,24 @@ inline bool tight_tiles() {
 
 inline bool try_b16(const InkMultiProj& mp, const float* x, int M, int K, bool fp16, int grid, cudaStream_t st) {
     static const bool direct = enabled("STRATA_INK_PASCAL_DIRECT_B16");
+    static const bool pipe = enabled("STRATA_INK_PASCAL_QKV_PIPE");
+    static const bool loader = enabled("STRATA_INK_PASCAL_WARP_SPECIALIZE");
+    if (M == 1 && (pipe || loader) && (K == 2304 || K == 3072)) {
+        static const int seen = std::fprintf(stderr,
+            "[InkCUDA] lab dispatch QKV_PIPE=%d WARP_SPECIALIZE=%d\n", int(pipe), int(loader));
+        (void)seen;
+        if (loader && pipe) {
+            if (fp16) direct_m1<true,true,true><<<grid,160,0,st>>>(mp,x,K);
+            else direct_m1<false,true,true><<<grid,160,0,st>>>(mp,x,K);
+        } else if (loader) {
+            if (fp16) direct_m1<true,false,true><<<grid,160,0,st>>>(mp,x,K);
+            else direct_m1<false,false,true><<<grid,160,0,st>>>(mp,x,K);
+        } else {
+            if (fp16) direct_m1<true,true><<<grid,128,0,st>>>(mp,x,K);
+            else direct_m1<false,true><<<grid,128,0,st>>>(mp,x,K);
+        }
+        return true;
+    }
     if (M == 1 && direct && K % 8 == 0) {
         if (fp16) direct_m1<true><<<grid, 128, 0, st>>>(mp, x, K);
         else direct_m1<false><<<grid, 128, 0, st>>>(mp, x, K);
@@ -195,16 +308,16 @@ inline bool try_b16(const InkMultiProj& mp, const float* x, int M, int K, bool f
 }
 
 inline bool try_q8(const InkMultiProj& mp, const float* x, int M, int K, int grid,
-                   InkQ8_1_G64* buf, size_t capacity, cudaStream_t st) {
+                   InkQ8_1_G64* buf, size_t capacity, cudaStream_t st, bool ready = false) {
     static const bool preq = enabled("STRATA_INK_PASCAL_PREQ_M1");
     static const bool tiled = enabled("STRATA_INK_PASCAL_VERIFY_Q8");
     const bool verify = tiled && verify_shape(M, K);
-    if (!verify && (M == 1 ? !preq : !(tight_tiles() && (M == 2 || M == 3 || M == 5 || M == 6)))) return false;
+    if (!ready && !verify && (M == 1 ? !preq : !(tight_tiles() && (M == 2 || M == 3 || M == 5 || M == 6)))) return false;
     const int blocks = M * (K / 64);
     if (!buf || K <= 0 || K % 64 || (size_t)blocks > capacity) return false;
     // Same 64-value groups and rounding as inline M1. Trade one extra
     // stream-ordered launch for quantizing each group only once.
-    k_ink_quant_q8_1<<<(blocks + 7) / 8, 256, 0, st>>>(x, buf, M, K);
+    if (!ready) k_ink_quant_q8_1<<<(blocks + 7) / 8, 256, 0, st>>>(x, buf, M, K);
     if (verify) {
         switch (M) {
             case 4: verify_q8<4><<<grid, 128, 0, st>>>(mp, buf, K); break;
