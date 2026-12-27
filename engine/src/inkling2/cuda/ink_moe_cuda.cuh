@@ -13,6 +13,7 @@
 //       * MX8 (code_id=16): lossless MXFP8 (L20..23) -> Blackwell sm_120a mxf8f6f4 TC for large M, fused hardware cvt/LUT for M=1..16
 //       * S1.5, S2_K, S3_K, S4_K, S5_K, S6_K, S8_K: Q8_1_G64 dp4a (M=1..16) + sm_80+ INT8 TC (prefill/batch) with paired 2-row w2 (SB_0..SB_8) + FP16 sq_xd_dn!
 #pragma once
+#include <cstdio>
 
 #include "ink_cuda.cuh"
 #include "strata/core/ink_caps.hpp"
@@ -2012,13 +2013,14 @@ __device__ __forceinline__ float dot16_h2_2acc(const __half2 (&w)[8], const __ha
 // ---- Ultra-Lean 128B-Coalesced uint4 High-Occupancy SF4/MX8 Gate+Up+SITU Kernel ----
 // Grid: (1152 / 16 = 72, max_active), Block: 128 (16 features/CTA, 8 lanes/feature -> 576 CTAs at M=1 = 3.4 full waves on 170 SMs!)
 // Uses 1-instruction hardware e4m3x2_to_f32x2 (zero branches!) + hoisted w_outer + dedicated n_e==1 fast path!
-template <int MAX_M, bool PRE = false, bool Packed = false, bool DirectSF = false, bool DirectMX = false>
+template <int MAX_M, bool PRE = false, bool Packed = false, bool DirectSF = false, bool DirectMX = false,
+          bool Lab = false>
 __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
     const uint8_t* __restrict__ sec4_base,
     const InkExpertDev* __restrict__ experts,
     InkMoeTables tb,
     const float* __restrict__ x_f32,          // [M, 2304]
-    float* __restrict__ h_f32) { // [P, 1152]
+    float* __restrict__ h_f32, unsigned lab = 0) { // [P, 1152]
     INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int ai = blockIdx.y;
     if (ai >= *tb.nact) return;
@@ -2035,6 +2037,15 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
     if (feat >= kInkInter) return;
 
     const uint8_t* body = sec4_base + ed.body_off;
+    if constexpr (Lab) {
+        // Prime the first cache line of each gate/up row during X staging.
+        if ((lab & 1) && lg < 2) {
+            const bool sf = ed.gu_code == FMT_SF4;
+            const auto* row = body + (sf ? 16 : 0) +
+                size_t(2 * feat + lg) * (sf ? kInkHidden / 2 : kInkHidden);
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(row));
+        }
+    }
     float w_outer = 1.0f;
     if (ed.gu_code == FMT_SF4) {
         const float2 h01 = *reinterpret_cast<const float2*>(body);
@@ -2067,7 +2078,29 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                 const uint16_t* gs2 = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * feat) * W_S_ROW);
                 const uint16_t* us2 = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * feat + 1) * W_S_ROW);
 
-                if constexpr (PRE) {
+                if (Lab && (lab & 2)) {
+                    uint4 next_g = gp16[lg], next_u = up16[lg];
+#pragma unroll 1
+                    for (int i = lg; i < 72; i += 8) {
+                        const uint4 gv = next_g, uv = next_u;
+                        if (i + 8 < 72) {
+                            next_g = gp16[i + 8];
+                            next_u = up16[i + 8];
+                        }
+                        const float2 sg = e4m3x2_to_f32x2(gs2[i]);
+                        const float2 su = e4m3x2_to_f32x2(us2[i]);
+                        std::conditional_t<DirectSF, float2, __half2> gw[8], uw[8];
+                        const __half2* xh0 = s_x[0] + i * 16;
+                        sf4_decode16_h2<Packed>(gv.x, gv.y, gw);
+                        sf4_decode16_h2<Packed>(uv.x, uv.y, uw);
+                        ag0 = fmaf(dot16_h2_2acc(gw, xh0), sg.x, ag0);
+                        au0 = fmaf(dot16_h2_2acc(uw, xh0), su.x, au0);
+                        sf4_decode16_h2<Packed>(gv.z, gv.w, gw);
+                        sf4_decode16_h2<Packed>(uv.z, uv.w, uw);
+                        ag0 = fmaf(dot16_h2_2acc(gw, xh0 + 8), sg.y, ag0);
+                        au0 = fmaf(dot16_h2_2acc(uw, xh0 + 8), su.y, au0);
+                    }
+                } else if constexpr (PRE) {
                     // PRE (sm_61/62, STRATA_INK_PASCAL_DEC_MOE=1): all 9 iterations unrolled so every lane keeps 18 weight loads in flight
 #pragma unroll
                     for (int j = 0; j < 9; ++j) {
@@ -2113,7 +2146,25 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_sf4_mx8(
                 const uint4* up16 = reinterpret_cast<const uint4*>(base_p + (size_t)(2 * feat + 1) * W_P_ROW);
                 const uint8_t* gs = base_s + (size_t)(2 * feat) * W_S_ROW;
                 const uint8_t* us = base_s + (size_t)(2 * feat + 1) * W_S_ROW;
-                for (int i = lg; i < 144; i += 8) {
+                if (Lab && (lab & 4)) {
+                    uint4 next_g = gp16[lg], next_u = up16[lg];
+#pragma unroll 1
+                    for (int i = lg; i < 144; i += 8) {
+                        const uint4 gv = next_g, uv = next_u;
+                        if (i + 8 < 144) {
+                            next_g = gp16[i + 8];
+                            next_u = up16[i + 8];
+                        }
+                        const float sg = ue8m0_to_f32(gs[i >> 1]);
+                        const float su = ue8m0_to_f32(us[i >> 1]);
+                        std::conditional_t<DirectMX, float2, __half2> gw[8], uw[8];
+                        mx8_decode16_h2(gv, gw);
+                        mx8_decode16_h2(uv, uw);
+                        const __half2* xh = s_x[0] + i * 8;
+                        ag0 = fmaf(dot16_h2_2acc(gw, xh), sg, ag0);
+                        au0 = fmaf(dot16_h2_2acc(uw, xh), su, au0);
+                    }
+                } else for (int i = lg; i < 144; i += 8) {
                     const float sg = ue8m0_to_f32(gs[i >> 1]);
                     const float su = ue8m0_to_f32(us[i >> 1]);
                     std::conditional_t<DirectMX, float2, __half2> gw[8], uw[8];
@@ -4804,6 +4855,18 @@ inline void launch_ink_moe_dispatch_only(
             } else
 #endif
             if (M == 1) {
+#if defined(STRATA_INK_PASCAL_FP32)
+                static const unsigned lab = unsigned(one("STRATA_INK_PASCAL_MOE_PREFETCH")) |
+                    (unsigned(one("STRATA_INK_PASCAL_SF4_PIPE")) << 1) |
+                    (unsigned(one("STRATA_INK_PASCAL_MX8_PIPE")) << 2);
+                if (lab && ink_is_sm61_62()) {
+                    static const int seen = std::fprintf(stderr,
+                        "[InkCUDA] lab dispatch MoE mask=%u (prefetch=1 SF4=2 MX8=4)\n", lab);
+                    (void)seen;
+                    if (pre) k_ink_moe_gu_sf4_mx8<1,true,false,false,false,true><<<g16,128,0,st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32, lab);
+                    else k_ink_moe_gu_sf4_mx8<1,false,false,false,false,true><<<g16,128,0,st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32, lab);
+                } else
+#endif
                 if (pre) k_ink_moe_gu_sf4_mx8<1, true><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
                 else     k_ink_moe_gu_sf4_mx8<1><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
                 ink_moe_mark(2);
