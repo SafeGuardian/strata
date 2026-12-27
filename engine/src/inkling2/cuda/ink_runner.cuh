@@ -4871,7 +4871,7 @@ struct InkCudaRunner {
     }
 
     // ---- Dense linear projection helper: Y[M, N] = X[M, K] @ W[N, K]^T ----
-    void linear_multi(const std::string* names, float* const* Ys, int count, const float* X, int M, bool exact_fp32_x = false) {
+    void linear_multi(const std::string* names, float* const* Ys, int count, const float* X, int M, bool exact_fp32_x = false, bool ready_q8 = false) {
         if (count <= 0) return;
         // sm_61/62 (STRATA_INK_PASCAL_QKV=1): a mixed-format list (Q8_ROW wq/gate + BF16 wr/wk/wv) runs as one fused launch per format
         static const bool pascal_qkv = [] { const char* e = std::getenv("STRATA_INK_PASCAL_QKV"); return e && e[0] == '1'; }();
@@ -4891,7 +4891,7 @@ struct InkCudaRunner {
                     for (int j = i; j < count; ++j) {
                         if (!done[j] && m.tinfo(names[j]).fmt == f) { gn[n] = names[j]; gy[n] = Ys[j]; ++n; done[j] = true; }
                     }
-                    linear_multi(gn, gy, n, X, M, exact_fp32_x);
+                    linear_multi(gn, gy, n, X, M, exact_fp32_x, ready_q8 && i == 0);
                 }
                 return;
             }
@@ -4952,7 +4952,7 @@ struct InkCudaRunner {
 #if defined(STRATA_INK_PASCAL_FP32)
                 if (cur_cc == 61 && K <= kInkQDim && cur_moe_ws && !m.all_sf4_vram &&
                     pascal_dense::try_q8(mp, X, M, K, grid, cur_moe_ws->xq_sk,
-                                         (size_t)cur_moe_ws->cap_M * (kInkHidden / 64), st)) return;
+                                         (size_t)cur_moe_ws->cap_M * (kInkHidden / 64), st, ready_q8)) return;
 #endif
                 if (M == 1) {
                     k_ink_gemv_multi_q8row_m1<<<grid, 128, 0, st>>>(mp, X, K);
@@ -5283,6 +5283,7 @@ struct InkCudaRunner {
         const float* nw_k = (const float*)m.trunk_ptr_stage(cur_stage, is_swa ? (p + ".attn_norm.weight") : (p + ".k_input_norm.weight"));
         const float* nw_v = (const float*)m.trunk_ptr_stage(cur_stage, is_swa ? (p + ".attn_norm.weight") : (p + ".v_input_norm.weight"));
 
+        bool ready_q8 = false;
         const float* in_q = d_inp0;
         const float* in_k = d_inp0;
         const float* in_v = d_inp0;
@@ -5548,7 +5549,21 @@ struct InkCudaRunner {
                 in_q = d_inp0; in_k = d_inp1; in_v = d_inp2;
             }
         } else {
-            k_ink_rms_norm<<<M, 256, 0, st>>>(d_cur, nw_q, d_inp0, nullptr, M, kInkHidden);
+#if defined(STRATA_INK_PASCAL_FP32)
+            static const bool fuse_q = pascal_dense::enabled("STRATA_INK_PASCAL_FUSED_NORM_Q");
+            // First visit only. The first format group consumes the buffer
+            // immediately, before any other projection can reuse scratch.
+            ready_q8 = fuse_q && M == 1 && m.sm_cc == 61 && !m.ls_active &&
+                !m.all_sf4_vram && cur_moe_ws && cur_moe_ws->xq_sk && cur_moe_ws->cap_M >= 1 &&
+                pascal_dense::enabled("STRATA_INK_PASCAL_QKV") &&
+                m.tinfo(p + ".attn.wq_du.weight").fmt == FMT_Q8ROW;
+            if (ready_q8) {
+                static const int seen = std::fprintf(stderr, "[InkCUDA] lab dispatch FUSED_NORM_Q\n");
+                (void)seen;
+                pascal_dense::norm_q8<<<M,256,0,st>>>(d_cur, nw_q, d_inp0, cur_moe_ws->xq_sk);
+            } else
+#endif
+                k_ink_rms_norm<<<M, 256, 0, st>>>(d_cur, nw_q, d_inp0, nullptr, M, kInkHidden);
             in_q = in_k = in_v = d_inp0;
         }
 
@@ -5749,7 +5764,7 @@ struct InkCudaRunner {
                 p + ".attn.wk_dv.weight", p + ".attn.wv_dv.weight"
             };
             float* ys[5] = { d_q, d_r, d_gate_attn, d_k_raw, d_v_raw };
-            linear_multi(names, ys, 5, in_q, M, exact_x);
+            linear_multi(names, ys, 5, in_q, M, exact_x, ready_q8);
             linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M, 0, false, exact_x);
         } else if (M <= 16 || q8f_dense) {
             const std::string names[3] = {
@@ -6772,13 +6787,25 @@ struct InkCudaRunner {
             for (int b = 0; b < n_blocks; ++b) stp.p[b] = block_ptrs[b];
             stp.p[n_blocks] = d_cur;
             stp.count = n_blocks + 1;
-            if (pf_bf16_res) {
-                rtx5090::k_ink_attn_res_mix_1pass<true><<<M, 256, 0, st>>>(
-                    stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
-            } else {
-                k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
+#if defined(STRATA_INK_PASCAL_FP32)
+            static const bool fuse_res = pascal_dense::enabled("STRATA_INK_PASCAL_FUSED_RESIDUAL");
+            if (fuse_res && m.sm_cc == 61 && !m.ls_active && !pf_bf16_res && M <= 8) {
+                static const int seen = std::fprintf(stderr, "[InkCUDA] lab dispatch FUSED_RESIDUAL\n");
+                (void)seen;
+                k_ink_attn_res_mix<<<M,256,0,st>>>(stp,
+                    (const float*)m.trunk_ptr("model.llm.attn_res.output_query"),
+                    d_h_norm, 1, M, kInkHidden, (const float*)m.trunk_ptr("model.llm.norm.weight"));
+            } else
+#endif
+            {
+                if (pf_bf16_res) {
+                    rtx5090::k_ink_attn_res_mix_1pass<true><<<M, 256, 0, st>>>(
+                        stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
+                } else {
+                    k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
+                }
+                k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
             }
-            k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
             if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
             if (replay_trace.device && mode == 0) replay_trace.mark(st, ReplayTrace::count - 1, d_h_norm, n_hid);
             dbg_hash(192, d_h_norm, M, kInkHidden);
@@ -8203,7 +8230,15 @@ struct InkCudaRunner {
             return;
         }
         head_logits_full(M);
-        k_ink_argmax_rows<<<M, 1024, 0, st>>>(d_logits, m.man.c.vocab_unpadded, d_argmax);
+#if defined(STRATA_INK_PASCAL_FP32)
+        static const bool reduce = pascal_dense::enabled("STRATA_INK_PASCAL_HEAD_REDUCE");
+        if (reduce && m.sm_cc == 61 && !m.ls_active) {
+            static const int seen = std::fprintf(stderr, "[InkCUDA] lab dispatch HEAD_REDUCE\n");
+            (void)seen;
+            pascal_dense::head_reduce<<<M, 1024, 0, st>>>(d_logits, m.man.c.vocab_unpadded, d_argmax);
+        } else
+#endif
+            k_ink_argmax_rows<<<M, 1024, 0, st>>>(d_logits, m.man.c.vocab_unpadded, d_argmax);
         prof_mark_end(7);
         INK_CK(cudaMemcpyAsync(h_out_ids, d_argmax, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
         INK_CK(cudaStreamSynchronize(st));
@@ -8253,7 +8288,15 @@ struct InkCudaRunner {
         for (int m0 = 0; m0 < M; m0 += 32) {
             const int mc = std::min(32, M - m0);
             head_logits_from(d_h_norm + (size_t)m0 * kInkHidden, mc);
-            k_ink_argmax_rows<<<mc, 1024, 0, st>>>(d_logits, m.man.c.vocab_unpadded, d_argmax + m0);
+#if defined(STRATA_INK_PASCAL_FP32)
+            static const bool reduce = pascal_dense::enabled("STRATA_INK_PASCAL_HEAD_REDUCE");
+            if (reduce && m.sm_cc == 61 && !m.ls_active) {
+                static const int seen = std::fprintf(stderr, "[InkCUDA] lab dispatch HEAD_REDUCE\n");
+                (void)seen;
+                pascal_dense::head_reduce<<<mc, 1024, 0, st>>>(d_logits, m.man.c.vocab_unpadded, d_argmax + m0);
+            } else
+#endif
+                k_ink_argmax_rows<<<mc, 1024, 0, st>>>(d_logits, m.man.c.vocab_unpadded, d_argmax + m0);
         }
         INK_CK(cudaMemcpyAsync(h_out_ids, d_argmax, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
         INK_CK(cudaStreamSynchronize(st));
