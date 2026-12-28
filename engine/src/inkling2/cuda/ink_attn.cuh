@@ -18,6 +18,7 @@
 #pragma once
 
 #include "ink_cuda.cuh"
+#include "ink_df2_chain.hpp"
 #include <cuda_fp8.h>
 
 namespace strata::ink {
@@ -451,7 +452,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa(
     if (tree_k) {
         const int dep = (int)tree_dep[m];
         for (int d_i = warp; d_i <= dep; d_i += 4) {
-            const int anc_node = (int)tree_anc[m * kInkMaxTreeDepth + d_i];
+            const int anc_node = (int)tree_anc[ink_chain_index(m, d_i)];
             const int kp = tp0 + d_i;
             if (kv.is_swa && (qp - kp) >= kInkSwaWin) continue;
             const size_t tbase = ((size_t)anc_node * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
@@ -593,7 +594,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk(
     for (int kp = s_beg + warp; kp < s_end; kp += 4) {
         float4 kv4, vv4;
         if (tree_k && kp >= tp0) {
-            const int anc_node = (int)tree_anc[m * kInkMaxTreeDepth + (kp - tp0)];
+            const int anc_node = (int)tree_anc[ink_chain_index(m, kp - tp0)];
             const size_t tbase = ((size_t)anc_node * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
             kv4 = *(const float4*)(tree_k + tbase);
             vv4 = *(const float4*)(tree_v + tbase);
