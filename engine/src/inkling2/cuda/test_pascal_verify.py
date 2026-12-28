@@ -84,7 +84,12 @@ template<bool SF,int K,int R> void check(){
         }
         for(unsigned mode : {0u,6u,24u,30u}){
             float a[R]{},b[R]{};
-            iv_project<SF,K,R>(reinterpret_cast<const uint8_t*>(data),scales,1,l,live,tile,mode,a,b);
+            iv_dispatch<SF,K,R>(reinterpret_cast<const uint8_t*>(data),scales,1,l,live,tile,mode,a,b);
+            if constexpr (R==8) {
+                float u[R]{},v[R]{};
+                iv_dispatch<SF,K,IV_AUTO>(reinterpret_cast<const uint8_t*>(data),scales,1,l,live,tile,mode,u,v);
+                for(int r=0;r<R;r++){same(u[r],ref[0][r]);same(v[r],ref[1][r]);}
+            }
             for(int r=0;r<R;r++){same(a[r],ref[0][r]);same(b[r],ref[1][r]);}
         }
     }
@@ -94,6 +99,8 @@ template<int R> void shapes(){
     check<true,1152,R>(); check<false,1152,R>();
 }
 int main(){
+    constexpr int expected[]={1,2,4,4,8,8,8,8};
+    for(int live=1;live<=8;++live) assert(iv_bucket(live)==expected[live-1]);
     for(unsigned n=0;n<65536;n++){
         float2 a,b;
         iv_sf_four(n,a,b);
@@ -101,14 +108,14 @@ int main(){
         same(iv_mx(n),mx(n));
     }
     shapes<1>(); shapes<2>(); shapes<4>(); shapes<8>();
-    puts("PASS: packed codes, both K sizes, tiles 1/2/4/8 and all tails");
+    puts("PASS: packed codes, both K sizes, tiles auto/1/2/4/8 and all tails");
 }
 """
 
 
 def test_verify():
     source = (ROOT / "ink_pascal_verify.cuh").read_text()
-    helpers = source[source.index("enum InkVerifyMode"):source.index("template<int Rows, bool Down>")]
+    helpers = source[source.index("enum InkVerifyMode"):source.index("template<int Config, bool Down>")]
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / "check"
         subprocess.run(["g++", "-std=c++17", "-O1", "-fno-strict-aliasing", "-x", "c++",
