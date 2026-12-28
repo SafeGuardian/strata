@@ -4837,9 +4837,11 @@ inline void launch_ink_moe_dispatch_only(
                     (one("STRATA_INK_PASCAL_VERIFY_SF4_FAST") ? IV_SF_FAST : 0u) |
                     (one("STRATA_INK_PASCAL_VERIFY_MX8_FAST") ? IV_MX_FAST : 0u);
                 static const int seen = std::fprintf(stderr,
-                    "[InkCUDA] verify MoE dispatch rows=%d mode=%u first_M=%d\n", rows, mode, int(M));
+                    "[InkCUDA] verify MoE dispatch rows=%s mode=%u first_M=%d\n",
+                    rows == IV_AUTO ? "auto" : rows == 1 ? "1" : rows == 2 ? "2" : rows == 4 ? "4" : "8", mode, int(M));
                 (void)seen;
                 switch (rows) {
+                    case IV_AUTO: launch_iv_pair<IV_AUTO>(g16, st, sec4_base, experts, ws, x_f32, mode); break;
                     case 1: launch_iv_pair<1>(g16, st, sec4_base, experts, ws, x_f32, mode); break;
                     case 2: launch_iv_pair<2>(g16, st, sec4_base, experts, ws, x_f32, mode); break;
                     case 4: launch_iv_pair<4>(g16, st, sec4_base, experts, ws, x_f32, mode); break;
