@@ -2033,10 +2033,20 @@ public:
         if (!adaptive && draft_plain_now(anchor_pos)) return 0;
         const bool dspark_opt = strata::ink::rtx5090::dspark_opt_on() && (runner_->d_tree_anc32 != nullptr);
         const bool deep_tree = (runner_->d_tree_anc32 != nullptr);   // deep verify tree allocated (5090 builder or the 5060 Ti PLD graft)
+        const auto& chain = strata::ink::InkDf2Chain::config();
+        if (anchor_pos <= 0 || anchor_pos >= std::min(eff_max_ctx_, dspark_->max_ctx) || max_emit < 1 || !out_emitted) return 0;
+        const int remaining = std::min(eff_max_ctx_, dspark_->max_ctx) - anchor_pos;
+        // Only the resident single-slot greedy path can use the extended shallow
+        // table. Leave the existing deep builder and window controllers alone.
+        const int chain_cap = chain.width && dev_cc_ == 61 && !deep_tree && dspark_->df2 &&
+            runner_->max_slots == 1 && !df2_cost_on_ && !xlong_gate_on_ &&
+            !strata::ink::ink_rtx5060ti_cfg(gpu_id_).pld &&
+            !model_.n_host_experts && !runner_->kv_host_ctx && !runner_->swa_in_host
+            ? chain.cap(remaining, max_emit, runner_->tree_cap) : 0;
         const int want_cap = (deep_tree && anchor_pos + 24 < eff_max_ctx_ && anchor_pos + 24 < dspark_->max_ctx)
                                  ? std::min(24, runner_->tree_cap)
-                                 : std::min(12, runner_->tree_cap);
-        if (anchor_pos <= 0 || anchor_pos + 12 >= eff_max_ctx_ || anchor_pos + 12 >= dspark_->max_ctx || max_emit < 1 || !out_emitted) return 0;
+                                 : std::max(chain_cap, std::min(12, runner_->tree_cap));
+        if (remaining <= 12) return 0;
         if (!runner_->ensure_global_kv_cap(anchor_pos + want_cap) || !dspark_->ensure_ctx_cap(anchor_pos + want_cap)) return 0;
 
         const bool dpol5090_on = dspark_opt && (runner_->max_slots == 1) && strata::ink::ink_5090_draftpol_on(gpu_id_) && (dspark_->df2 != nullptr);
@@ -2316,6 +2326,7 @@ public:
         const auto& opt5060_sp = strata::ink::ink_rtx5060ti_cfg(gpu_id_);
         int max_nodes = 0;
         int real_M = 0;
+        int chain_calls = 0;
         auto st_t1 = st_t0;
         if (dspark_opt) {
         // 2. Root-PLD-First (zero-cost exact >=3-gram suffix spine) + W=3..4 Multi-Branch Bayes-Optimal Beam Tree!
@@ -2556,6 +2567,18 @@ public:
                 strata::ink::ink_pld_graft_tree(slot0_hist_, anchor_tok, tr, pld_cap, max_d);
             }
         }
+        // Recheck residency after ensure_global_kv_cap. Never read or
+        // ingest speculative KV between DFlash calls. ctx_hi stays fixed.
+        if (chain_cap && dspark_->last_deepest_logp > -20.f && !policy_plain && !used_root_pld && tr.M == 8 &&
+            !model_.n_host_experts && !runner_->kv_host_ctx && !runner_->swa_in_host &&
+            !runner_->elastic_kv.tier2_active_for_pos(anchor_pos + chain_cap - 1)) {
+            chain_calls = chain.extend(tr, chain_cap, anchor_pos, strata::ink::kInkVocabUnpad,
+                dspark_->last_deepest_logp, dspark_->df2->conf_pow,
+                [&](int32_t token, int32_t committed, int32_t pos, int32_t* ids, float* conf) {
+                    const int32_t slot_id = 0;
+                    return dspark_->df2->draft(1, &slot_id, &token, &pos, ids, conf, &committed);
+                });
+        }
         st_t1 = sp_now();
         real_M = tr.M;
 
@@ -2597,8 +2620,9 @@ public:
         runner_->head_argmax_exact(tr.M, target_next);
         auto st_t3 = sp_now();
 
-        // 4. Exact greedy tree walk (clamped to min(max_emit, 24 on an sm_120 card with the drafting switches on, else 8); never walks dummy padding nodes >= real_M!)
-        const int emit_cap = std::min(max_emit, dspark_opt ? std::min(24, max_nodes) : (deep_tree ? 24 : 8));
+        // 4. Only verified children may be followed. Never exceed caller capacity.
+        const int shallow_limit = chain_calls ? real_M : 8;
+        const int emit_cap = std::min(max_emit, dspark_opt ? std::min(24, max_nodes) : (deep_tree ? 24 : shallow_limit));
         int32_t path[strata::ink::kInkMaxTree] = {};
         int n_emit = 0;
         int cur_node = 0;
@@ -2680,6 +2704,9 @@ public:
             }
         }
 #endif
+        if (chain.width && chain.trace)
+            std::fprintf(stderr, "[DF2-CHAIN] pos=%d requested=%d max_emit=%d cap=%d extra_calls=%d M=%d emit=%d\n",
+                         anchor_pos, chain.width, max_emit, chain_cap, chain_calls, real_M, n_emit);
         if (out_drafted) *out_drafted = tr.M - 1;
         return n_emit;
     }

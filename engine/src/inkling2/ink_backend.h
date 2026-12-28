@@ -220,7 +220,9 @@ public:
     virtual bool adaptive_df2_greedy(int, int) const { return false; }
 
     // Optional fused on-device greedy speculative step (W=4 Adaptive Beam Tree + zero-logits-D2H verify + commit).
-    // Returns n_emit in 1..min(8, max_emit) on success, 0 to fall back to dspark_draft + forward_batch, or -1 on error.
+    // Provide 32 output slots as in bench, spec-check and serve. Successful steps
+    // emit at most max_emit tokens (stock shallow 8, Pascal chain 16, deep 24).
+    // Returns 0 to fall back to dspark_draft + forward_batch, or -1 on error.
     virtual int dspark_spec_step_greedy(
         int slot,
         int32_t anchor_tok,

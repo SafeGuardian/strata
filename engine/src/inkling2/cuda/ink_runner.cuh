@@ -67,7 +67,9 @@ struct InkTreeSpec {
             if (depth[i] > max_depth) max_depth = depth[i];
             int cur = i;
             for (int d = (int)depth[i]; d >= 0; --d) {
+                static_assert(kInkMaxTree == 32 && kInkMaxTreeDepth == 8);
                 if (d < kInkMaxTreeDepth) anc[i][d] = (uint8_t)cur;
+                else if (M <= 16 && d < 16) anc[i+16][d-8] = (uint8_t)cur;
                 if (d < kInkMaxTree)      anc32[i][d] = (uint8_t)cur;
                 cur = (cur > 0) ? (int)parent[cur] : -1;
             }
@@ -6101,7 +6103,7 @@ struct InkCudaRunner {
                 } else {
                     // opt-in (STRATA_INK_VERIFY_SHARED_KV, off by default; LCTX, f-lctx 1cb531beb): a global-visit verify step reads each KV cell once for a group of rows; bit-identical partials
                     const bool m1_tile = M == 1 && (mode == 0 || mode == 2) && pascal_schedule.wide_fp8[1].rows;
-                    const auto pascal_tile = m1_tile || (mode == 2 && M >= 2 && M <= 8)
+                    const auto pascal_tile = m1_tile || (mode == 2 && M >= 2 && M <= 16)
                         ? pascal_schedule.pick(M, kv_desc[visit]) : InkPascalTile{};
                     const bool tiled = pascal_tile.rows &&
                         ink_launch_splitk_shared_raw(st, pascal_tile.rows, d_q, d_rel_table, d_sinks, kv_desc[visit],
