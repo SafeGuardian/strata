@@ -51,10 +51,18 @@ __device__ __forceinline__ void iv_unpack(uint4 v, int part, bool fast, float2 (
     }
 }
 
-template<bool SF, int K, int Rows>
+// The CTA reads one expert's count on every replay. The binning tile size
+// and global draft width do not determine the projection loop bound.
+constexpr int IV_AUTO = -1;
+__device__ __forceinline__ int iv_bucket(int live) {
+    return live <= 1 ? 1 : live <= 2 ? 2 : live <= 4 ? 4 : 8;
+}
+
+template<bool SF, int K, int Limit, int Rows>
 __device__ __forceinline__ void iv_project(
     const uint8_t* data, const uint8_t* scales, int feat, int lane, int live,
     const __half2 (&tile)[Rows][K/2], unsigned mode, float (&a)[Rows], float (&b)[Rows]) {
+    static_assert(Limit <= Rows);
     constexpr int vec = SF ? K/32 : K/16;
     constexpr int stride = SF ? K/16 : K/32;
     const auto* p = reinterpret_cast<const uint4*>(data) + 2*feat*vec;
@@ -85,7 +93,7 @@ __device__ __forceinline__ void iv_project(
             iv_unpack<SF>(v0, part, fast, w0);
             iv_unpack<SF>(v1, part, fast, w1);
 #pragma unroll
-            for (int r = 0; r < Rows; ++r) {
+            for (int r = 0; r < Limit; ++r) {
                 if (r >= live) continue;
                 // Share activation conversions across both outputs. Retain
                 // the two-accumulator dot16 reduction order for each.
@@ -106,11 +114,33 @@ __device__ __forceinline__ void iv_project(
     }
 }
 
-template<int Rows, bool Down>
+// Specialize outside the weight loop. Keep the two most common cases
+// constant-sized, including the live count, so they have no tail predicates.
+template<bool SF, int K, int Config, int Rows>
+__device__ __forceinline__ void iv_dispatch(
+    const uint8_t* data, const uint8_t* scales, int feat, int lane, int live,
+    const __half2 (&tile)[Rows][K/2], unsigned mode, float (&a)[Rows], float (&b)[Rows]) {
+    if constexpr (Config == IV_AUTO) {
+        static_assert(Rows == 8);
+        switch (iv_bucket(live)) {
+            case 1: iv_project<SF,K,1>(data, scales, feat, lane, 1, tile, mode, a, b); break;
+            case 2: iv_project<SF,K,2>(data, scales, feat, lane, 2, tile, mode, a, b); break;
+            case 4: iv_project<SF,K,4>(data, scales, feat, lane, live, tile, mode, a, b); break;
+            default: iv_project<SF,K,8>(data, scales, feat, lane, live, tile, mode, a, b); break;
+        }
+    } else {
+        static_assert(Config == Rows);
+        iv_project<SF,K,Rows>(data, scales, feat, lane, live, tile, mode, a, b);
+    }
+}
+
+template<int Config, bool Down>
 __global__ void __launch_bounds__(128) k_ink_pascal_verify_moe(
     const uint8_t* base, const InkExpertDev* experts, InkMoeTables tb,
     const float* x, const float* weights, float* dst, unsigned mode) {
     INK_PDL_WAIT();
+    // A single launch retains the worst-case shared allocation even for r1.
+    constexpr int Rows = Config == IV_AUTO ? 8 : Config;
     constexpr int K = Down ? kInkInter : kInkHidden;
     static_assert(kInkHidden == 2*kInkInter && kInkInter % 16 == 0);
     const int ai = blockIdx.y;
@@ -148,8 +178,8 @@ __global__ void __launch_bounds__(128) k_ink_pascal_verify_moe(
         }
         __syncthreads();
         float a[Rows]{}, b[Rows]{};
-        if (sf) iv_project<true,K,Rows>(data, scales, feat, lane, live, tile, mode, a, b);
-        else iv_project<false,K,Rows>(data, scales, feat, lane, live, tile, mode, a, b);
+        if (sf) iv_dispatch<true,K,Config>(data, scales, feat, lane, live, tile, mode, a, b);
+        else iv_dispatch<false,K,Config>(data, scales, feat, lane, live, tile, mode, a, b);
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
             if (r >= live) continue;
@@ -190,6 +220,7 @@ inline void launch_iv_pair(dim3 grid, cudaStream_t st, const uint8_t* base,
 inline int iv_rows() {
     const char* p = std::getenv("STRATA_INK_PASCAL_VERIFY_TILE_ROWS");
     if (!p || !*p || (p[0] == '0' && !p[1])) return 0;
+    if (p[0]=='a' && p[1]=='u' && p[2]=='t' && p[3]=='o' && !p[4]) return IV_AUTO;
     if (!p[1] && (*p == '1' || *p == '2' || *p == '4' || *p == '8')) return *p - '0';
     std::fprintf(stderr, "[InkCUDA] invalid VERIFY_TILE_ROWS, keeping stock dispatch\n");
     return 0;
