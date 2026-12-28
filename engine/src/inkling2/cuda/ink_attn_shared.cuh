@@ -266,7 +266,7 @@ __device__ __forceinline__ void ink_shared_partition(
             float4 kv4 = ck4, vv4 = cv4;
             if (from_tree) {
                 const int m = g * RG + i;
-                const int anc_node = (int)tree_anc[m * kInkMaxTreeDepth + (kp - tp0)];
+                const int anc_node = (int)tree_anc[ink_chain_index(m, kp - tp0)];
                 const size_t tbase = ((size_t)anc_node * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
                 kv4 = *(const float4*)(tree_k + tbase);
                 vv4 = *(const float4*)(tree_v + tbase);
@@ -407,7 +407,7 @@ __global__ void k_shared_selfcheck_bytes(uint8_t* k, uint8_t* v, size_t n) {
 }
 
 inline bool ink_shared_selfcheck(int rg, int variant = 0, int rows = 8, bool plain = false) {
-    if (rows < 1 || rows > 8 || (rows == 1 && (rg != 1 || (variant != 9 && (variant & 255) != 27)))) return false;
+    if (rows < 1 || rows > 16 || (rows == 1 && (rg != 1 || (variant != 9 && (variant & 255) != 27)))) return false;
     constexpr int kCap = 6000, kSp = kInkAttnMaxSplits, kTp0 = 5000;
     const int kM = rows;
     const size_t kv_n = (size_t)kCap * kInkKVHeads * kInkHeadDim, np = (size_t)kM * kInkHeads * kSp;
@@ -434,12 +434,12 @@ inline bool ink_shared_selfcheck(int rg, int variant = 0, int rows = 8, bool pla
         k_shared_selfcheck_fill<<<8, 256>>>(sinks, (size_t)kM * kInkHeads, 5, 8.0f);
         k_shared_selfcheck_fill<<<64, 256>>>(tk, (size_t)kM * kInkKVHeads * kInkHeadDim, 6, 4.0f);
         k_shared_selfcheck_fill<<<64, 256>>>(tv, (size_t)kM * kInkKVHeads * kInkHeadDim, 7, 4.0f);
-        int32_t hp[8];
+        int32_t hp[16];
         uint8_t ha[32 * kInkMaxTreeDepth] = {}, hd[32] = {};
-        for (int i = 0; i < kM; ++i) {   // a chain of 8 nodes: node i sees ancestors 0..i
+        for (int i = 0; i < kM; ++i) {   // a linear chain: node i sees ancestors 0..i
             hp[i] = kTp0 + i;
             hd[i] = (uint8_t)i;
-            for (int d = 0; d <= i && d < kInkMaxTreeDepth; ++d) ha[i * kInkMaxTreeDepth + d] = (uint8_t)d;
+            for (int d = 0; d <= i; ++d) ha[ink_chain_index(i, d)] = (uint8_t)d;
         }
         cudaMemcpy(pos, hp, kM * sizeof(*hp), cudaMemcpyHostToDevice);
         cudaMemcpy(anc, ha, sizeof(ha), cudaMemcpyHostToDevice);
@@ -595,8 +595,8 @@ inline InkPascalTile ink_pascal_tile_init() {
 // The graph cache keys on M, not live position. Never bake a request's
 // current context length into a graph that may serve another request.
 struct InkPascalSchedule {
-    InkPascalTile by_m[9]{};
-    InkPascalTile wide_fp8[9]{};
+    InkPascalTile by_m[17]{};
+    InkPascalTile wide_fp8[17]{};
 
     InkPascalTile pick(int m, const InkKvVisitDesc& kv) const {
         if (wide_fp8[m].rows && !kv.is_swa && kv.kv_fmt == 1 && !kv.host_cap)
@@ -645,7 +645,8 @@ struct InkPascalSchedule {
         }
         const char* pipe = std::getenv("STRATA_INK_PASCAL_PIPE_VERIFY");
         if (pipe && (pipe[0] == '2' || pipe[0] == '3') && !pipe[1]) {
-            for (int m = 2; m <= 8; ++m) {
+            const int limit = std::max(8, InkDf2Chain::config().width);
+            for (int m = 2; m <= limit; ++m) {
                 const int rows = pipe[0] == '3' && (m == 3 || m >= 5) ? 3 : 2;
                 const bool pass = ink_shared_selfcheck(rows, 27, m);
                 std::fprintf(stderr, "[InkCUDA] pipeline M=%d rows=%d parity=%s\n",
