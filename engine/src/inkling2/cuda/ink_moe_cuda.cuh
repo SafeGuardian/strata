@@ -4651,6 +4651,8 @@ inline void launch_ink_moe_router(
 
 // Shared GPU expert execution helper (bins tier<=1 experts in `experts` and writes weighted outputs to ws.y_pair)
 #if defined(STRATA_INK_PASCAL_FP32)
+#include "ink_pascal_verify.cuh"
+
 // The selected format changes only weight decoding, never the router or the reduction.
 template<int Rows, bool Packed, bool DirectSF, bool DirectMX>
 inline void launch_pascal_expert_pair(dim3 grid, cudaStream_t st, const uint8_t* base,
@@ -4826,7 +4828,26 @@ inline void launch_ink_moe_dispatch_only(
             const bool mx = info.has_mx8 && small && direct_mx;
             // Direct kernels use four rows and take priority over VERIFY_PAIRS.
             // Leave all S_K dispatch below intact for mixed-format layers.
-            if ((sf || mx) && ink_is_sm61_62()) {
+            static const int rows = iv_rows();
+            if (rows && M >= 1 && M <= 8 && ink_is_sm61_62()) {
+                static const unsigned mode =
+                    (one("STRATA_INK_PASCAL_VERIFY_MOE_PREFETCH") ? IV_PREFETCH : 0u) |
+                    (one("STRATA_INK_PASCAL_VERIFY_SF4_PIPE") ? IV_SF_PIPE : 0u) |
+                    (one("STRATA_INK_PASCAL_VERIFY_MX8_PIPE") ? IV_MX_PIPE : 0u) |
+                    (one("STRATA_INK_PASCAL_VERIFY_SF4_FAST") ? IV_SF_FAST : 0u) |
+                    (one("STRATA_INK_PASCAL_VERIFY_MX8_FAST") ? IV_MX_FAST : 0u);
+                static const int seen = std::fprintf(stderr,
+                    "[InkCUDA] verify MoE dispatch rows=%s mode=%u first_M=%d\n",
+                    rows == IV_AUTO ? "auto" : rows == 1 ? "1" : rows == 2 ? "2" : rows == 4 ? "4" : "8", mode, int(M));
+                (void)seen;
+                switch (rows) {
+                    case IV_AUTO: launch_iv_pair<IV_AUTO>(g16, st, sec4_base, experts, ws, x_f32, mode); break;
+                    case 1: launch_iv_pair<1>(g16, st, sec4_base, experts, ws, x_f32, mode); break;
+                    case 2: launch_iv_pair<2>(g16, st, sec4_base, experts, ws, x_f32, mode); break;
+                    case 4: launch_iv_pair<4>(g16, st, sec4_base, experts, ws, x_f32, mode); break;
+                    case 8: launch_iv_pair<8>(g16, st, sec4_base, experts, ws, x_f32, mode); break;
+                }
+            } else if ((sf || mx) && ink_is_sm61_62()) {
                 if (sf && mx)   launch_pascal_expert_pair<4, false, true, true>(g16, st, sec4_base, experts, ws, x_f32);
                 else if (sf)   launch_pascal_expert_pair<4, false, true, false>(g16, st, sec4_base, experts, ws, x_f32);
                 else if (pack) launch_pascal_expert_pair<4, true, false, true>(g16, st, sec4_base, experts, ws, x_f32);
