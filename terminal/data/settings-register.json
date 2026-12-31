@@ -51311,6 +51311,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PASCAL_MMQ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7456,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1920,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "kernels",
+   "note": "Enable experimental sm_61 MMQ tiles for eligible Q4Lite Q8 grouped prefill and native K-quant I8 experts. Disabled by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PATTN_SM60",
    "backends": [
     "cuda-hip"
@@ -84421,5 +84460,5 @@
    }
   }
  ],
- "count": 2114
+ "count": 2118
 }
