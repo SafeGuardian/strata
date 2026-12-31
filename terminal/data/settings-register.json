@@ -4212,6 +4212,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BW_Q4_WIN_GROUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_bw.hpp",
+     "line": 476,
+     "backend": "cuda-hip",
+     "fn": "env_flag_set"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Opt into grouped MoE for short Q4 verification windows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BW_Q4_WIN_NS",
    "backends": [
     "cuda-hip"
@@ -51311,6 +51339,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PASCAL_MMQ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7456,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1920,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "kernels",
+   "note": "Enable experimental sm_61 MMQ tiles for eligible Q4Lite Q8 grouped prefill and native K-quant I8 experts. Disabled by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PATTN_SM60",
    "backends": [
     "cuda-hip"
@@ -63539,6 +63606,76 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_BURST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1708,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1708,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1732,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1732,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu.orig",
+     "line": 1708,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu.orig",
+     "line": 1708,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu.orig",
+     "line": 1732,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu.orig",
+     "line": 1732,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Pascal burst-staged expert GEMV experiment.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_CONST_LUT",
    "backends": [
     "cuda-hip"
@@ -64291,6 +64428,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_GDN_PROF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_gdn.cu",
+     "line": 661,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Enable profiling of Q4 GDN kernels.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_GDN_TC_NORM",
    "backends": [
     "cuda-hip"
@@ -64618,6 +64783,76 @@
    "status": "opt-in",
    "owner": "q4lite",
    "note": "strata-q4-lite CUDA: set to keep CUDA's lazy kernel-module loading; by default main() sets CUDA_MODULE_LOADING=EAGER (unless the user set it), which removes ~80 ms of first-use loading from the first prompt batches.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_MGROUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1709,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1709,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1733,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1733,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu.orig",
+     "line": 1709,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu.orig",
+     "line": 1709,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu.orig",
+     "line": 1733,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu.orig",
+     "line": 1733,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Experimental micro-grouped MoE verification on Pascal.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -66976,6 +67211,52 @@
    "status": "rollback",
    "owner": "L32-SYCL",
    "note": "Intel Arc (SYCL), Battlemage only: a 1-pass block-FP16 Xe2 XMX GEMM for the packed trunk matrices when a batch has N >= 16 rows (prompt reading). STRATA_Q4_TRUNK_1PASS=0 goes back to the per-token dp4a GEMV path (slower prefill, same results within the band).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_WINOVL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1680,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu",
+     "line": 1680,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu.orig",
+     "line": 1680,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_moe.cu.orig",
+     "line": 1680,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "Diagnostic expert overlap histogram for verification windows. Synchronizes the stream.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -84421,5 +84702,5 @@
    }
   }
  ],
- "count": 2114
+ "count": 2123
 }

@@ -1906,10 +1906,45 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
     else (lut_mode() != 0 ? k_grouped<true, false, 1> : k_grouped<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
 }
 
+#if !defined(STRATA_USE_HIP)
+namespace {
+#include "q4_pascal_mmq.cuh"
+
+// Only replace a grouped Q8 launch. This flag alone never requests
+// quantization or changes the exact/float path or a small verify window.
+template<bool DN>
+bool try_pascal_mmq(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
+                    int base, const uint8_t* const* slabs, int P, int top_k, int D, int I,
+                    const Q8Blk* x, float* out, int max_tiles, cudaStream_t s) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_PASCAL_MMQ");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (!enabled || top_k <= 0 || P / top_k < 32 || D <= 0 || I <= 0 || (D & 255) || (I & 255)) return false;
+    int dev = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        major != 6 || minor != 1) return false;
+    const int rows = DN ? D : 2 * I;
+    const dim3 grid((rows + 31) / 32, max_tiles);
+    k_pascal_mmq<DN><<<grid, 128, 0, s>>>(sec4, desc, base, slabs, w.perm, w.tile_e, w.tile_j,
+        w.exp_start, w.exp_cnt, w.ntiles, top_k, rows, DN ? I : D, I, x, out, e8p_dev());
+    static std::atomic<bool> noted{false};
+    if (!noted.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "[pascal-mmq] q4lite %s 32x16 N=%d device=%d\n", DN ? "DN" : "GU", P / top_k, dev);
+    return true;
+}
+} // namespace
+#endif
+
 void grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* x, float* gu,
                    cudaStream_t s) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
+#if !defined(STRATA_USE_HIP)
+    if (try_pascal_mmq<false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, gu, max_tiles, s)) return;
+#endif
     (lut_mode() != 0 ? k_grouped<false, true, 1> : k_grouped<false, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
 }
 
@@ -1917,6 +1952,9 @@ void grouped_dn_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* de
                    cudaStream_t s) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
+#if !defined(STRATA_USE_HIP)
+    if (try_pascal_mmq<true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, max_tiles, s)) return;
+#endif
     (lut_mode() != 0 ? k_grouped<true, true, 1> : k_grouped<true, true, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
 }
 
