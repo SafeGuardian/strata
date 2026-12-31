@@ -7437,6 +7437,7 @@ struct I8Volta {
     bool on = false;
     size_t smem_sm = 0, reserved = 0;
     bool pascal_grid = false;
+    bool pascal_mmq = false;
 };
 I8Volta i8_volta() {
 #if defined(__HIPCC__)
@@ -7451,7 +7452,11 @@ I8Volta i8_volta() {
     static I8Volta per[64];
     static bool done[64] = {};
     int dev = 0;
-    if ((!volta && !pascal) || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return {};
+    static const bool pascal_mmq = [] {
+        const char* v = std::getenv("STRATA_PASCAL_MMQ");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    if ((!volta && !pascal && !pascal_mmq) || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return {};
     std::lock_guard<std::mutex> lk(mu);
     if (!done[dev]) {
         done[dev] = true;
@@ -7460,7 +7465,8 @@ I8Volta i8_volta() {
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         cudaDeviceGetAttribute(&sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
         if (cudaDeviceGetAttribute(&res, cudaDevAttrReservedSharedMemoryPerBlock, dev) != cudaSuccess) { cudaGetLastError(); res = 0; }
-        per[dev] = {volta && strata::cc_of(major, minor) == 70 && sm > 0, (size_t) sm, (size_t) res, pascal && major == 6 && minor == 1};
+        per[dev] = {volta && strata::cc_of(major, minor) == 70 && sm > 0, (size_t) sm, (size_t) res, pascal && major == 6 && minor == 1,
+                    pascal_mmq && major == 6 && minor == 1};
     }
     return per[dev];
 #endif
@@ -7634,6 +7640,18 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     } else {
         tm = stock_tile;
     }
+    // Q*_K GGUF path. Keep the existing Q8 quantization and DP4A reduction
+    // order, but use one 16-entry slice (less padding for sparse experts).
+    // Both halves must use the same tile_off table. Never override an explicit TM.
+#if !defined(__HIPCC__)
+    if (vo.pascal_mmq && !tm_set && avg <= 16 &&
+        L.gu_type >= 12 && L.gu_type <= 14 && L.d_type >= 12 && L.d_type <= 14) {
+        tm = 1;
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "[pascal-mmq] native_i8 TM=1 GU=%d DN=%d\n", L.gu_type, L.d_type);
+    }
+#endif
     const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,

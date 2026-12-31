@@ -1292,6 +1292,18 @@ void i8h_launch(const I8Args& a, cudaStream_t s) {
 template <int T, bool GU>
 void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
 #if !defined(__HIPCC__)
+    if constexpr (T >= 12 && T <= 14) {
+        if (tm == 1) {
+            // Fixed 16-entry x 64-row tile. No N8 scratch aliasing or grid tables.
+            constexpr size_t bytes = I8Smem<T, 1>::bytes;
+            static_assert(bytes <= I8_SMEM_48K, "SM61 shared memory");
+            const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
+            i8_kernel<T, GU, 1, false><<<grid, I8_NT, bytes, s>>>(a.grp_ptr, a.grp_start, a.n_groups,
+                a.tile_off, GU ? a.ent_tok : a.ent_dst, GU ? a.x : a.hq, GU ? a.hq : nullptr, a.out, a.L, a.bisect);
+            i8_note_launch(GU, 1, bytes);
+            return;
+        }
+    }
     if constexpr (i8h_type(T)) {
         if (tm == 5) { i8h_launch<T, GU>(a, s); return; }   // the Volta tensor-core form (native_expert_i8 takes tile 5 only on a compute capability 7.0 card)
     }
